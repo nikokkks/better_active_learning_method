@@ -1,0 +1,1132 @@
+#!/usr/bin/env python3
+"""Extract SOTA Active Learning features and exact per-image YOLO losses to a .npz file.
+
+Extracts 7 strictly label-free feature families from a trained Ultralytics YOLO model
+(e.g. YOLO12n `best.pt`) on `train` + `val` (or unlabeled `test`), along with exact
+per-image YOLO losses (`total`, `box`, `cls`, `dfl`) via `v8DetectionLoss`.
+
+Feature families extracted per image:
+  1. Multi-scale Neck feature maps (P3, P4, P5): GAP+GMP embeddings + scalar stats
+  2. Classification BCE uncertainty (pre-NMS gray zone & post-NMS entropy/margin/LC)
+  3. Native YOLO DFL localization uncertainty (4-edge 16-bin entropy/variance/peak/edge-asymmetry)
+  4. TTA Horizontal-Flip epistemic consistency (IoU instability, JS divergence, unmatched rate, emb drift)
+  5. Pre-NMS cluster competition, spatial crowding, scale distribution & class diversity
+  6. Latent-space novelty (1-NN / 5-NN cosine distance to train pool, LOO for train) & BADGE proxy
+  7. Intrinsic image complexity (aspect ratio, brightness, contrast, Laplacian sharpness, gradient)
+
+Usage:
+    # Extract train + val features & ground-truth losses for training the loss predictor
+    python scripts/active_learning/extract_features_and_loss.py \
+        --weights runs/training/yolo12n/weights/best.pt \
+        --data-dir data \
+        --splits train val \
+        --out data/al_features_trainval.npz
+
+    # Extract unlabeled pool (test) features using train embeddings as novelty reference
+    python scripts/active_learning/extract_features_and_loss.py \
+        --weights runs/training/yolo12n/weights/best.pt \
+        --data-dir data \
+        --splits test \
+        --no-labels \
+        --ref-npz data/al_features_trainval.npz \
+        --out data/al_features_test.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+EPS = 1e-7
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy image & geometry helpers (testable without torch/ultralytics)
+# ---------------------------------------------------------------------------
+
+
+def letterbox_numpy(
+    img_rgb: np.ndarray,
+    imgsz: int = 640,
+    pad_value: int = 114,
+) -> tuple[np.ndarray, float, int, int]:
+    """Resize RGB uint8 image with aspect-ratio preserving letterbox to (imgsz, imgsz)."""
+    h0, w0 = img_rgb.shape[:2]
+    scale = min(imgsz / h0, imgsz / w0)
+    new_w = int(round(w0 * scale))
+    new_h = int(round(h0 * scale))
+
+    try:
+        import cv2
+
+        resized = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    except ImportError:
+        from PIL import Image
+
+        resized = np.asarray(
+            Image.fromarray(img_rgb).resize((new_w, new_h), Image.BILINEAR),
+            dtype=np.uint8,
+        )
+
+    pad_w = imgsz - new_w
+    pad_h = imgsz - new_h
+    pad_left = pad_w // 2
+    pad_top = pad_h // 2
+
+    canvas = np.full((imgsz, imgsz, 3), pad_value, dtype=np.uint8)
+    canvas[pad_top : pad_top + new_h, pad_left : pad_left + new_w] = resized
+    return canvas, scale, pad_left, pad_top
+
+
+def transform_gt_to_letterbox(
+    gt_xywh_norm: np.ndarray,
+    orig_hw: tuple[int, int],
+    scale: float,
+    pad_left: int,
+    pad_top: int,
+    imgsz: int,
+) -> np.ndarray:
+    """Convert YOLO normalized (xc, yc, w, h) from original image to letterboxed canvas."""
+    if gt_xywh_norm.size == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+
+    h0, w0 = orig_hw
+    xc = gt_xywh_norm[:, 0] * w0
+    yc = gt_xywh_norm[:, 1] * h0
+    bw = gt_xywh_norm[:, 2] * w0
+    bh = gt_xywh_norm[:, 3] * h0
+
+    x1 = (xc - bw / 2.0) * scale + pad_left
+    x2 = (xc + bw / 2.0) * scale + pad_left
+    y1 = (yc - bh / 2.0) * scale + pad_top
+    y2 = (yc + bh / 2.0) * scale + pad_top
+
+    x1 = np.clip(x1, 0.0, float(imgsz))
+    x2 = np.clip(x2, 0.0, float(imgsz))
+    y1 = np.clip(y1, 0.0, float(imgsz))
+    y2 = np.clip(y2, 0.0, float(imgsz))
+
+    out_xc = ((x1 + x2) / 2.0) / imgsz
+    out_yc = ((y1 + y2) / 2.0) / imgsz
+    out_w = np.clip((x2 - x1) / imgsz, 0.0, 1.0)
+    out_h = np.clip((y2 - y1) / imgsz, 0.0, 1.0)
+    return np.stack([out_xc, out_yc, out_w, out_h], axis=1).astype(np.float32)
+
+
+def compute_image_complexity(img_rgb: np.ndarray) -> dict[str, float]:
+    """Family 7: Intrinsic image statistics (aspect ratio, brightness, contrast, sharpness, edges)."""
+    h0, w0 = img_rgb.shape[:2]
+    gray = (
+        0.299 * img_rgb[..., 0].astype(np.float32)
+        + 0.587 * img_rgb[..., 1].astype(np.float32)
+        + 0.114 * img_rgb[..., 2].astype(np.float32)
+    ) / 255.0
+
+    # 3x3 discrete Laplacian via slicing (zero extra dependency)
+    if h0 >= 3 and w0 >= 3:
+        lap = (
+            -4.0 * gray[1:-1, 1:-1]
+            + gray[:-2, 1:-1]
+            + gray[2:, 1:-1]
+            + gray[1:-1, :-2]
+            + gray[1:-1, 2:]
+        )
+        lap_var = float(np.var(lap))
+        gx = gray[1:-1, 2:] - gray[1:-1, :-2]
+        gy = gray[2:, 1:-1] - gray[:-2, 1:-1]
+        grad_mag = float(np.mean(np.sqrt(gx * gx + gy * gy + EPS)))
+    else:
+        lap_var = 0.0
+        grad_mag = 0.0
+
+    return {
+        "img_aspect_ratio": float(w0 / max(h0, 1)),
+        "img_brightness_mean": float(np.mean(gray)),
+        "img_contrast_std": float(np.std(gray)),
+        "img_laplacian_var": lap_var,
+        "img_grad_mag_mean": grad_mag,
+    }
+
+
+def pairwise_iou_numpy(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
+    """Compute [Na, Nb] IoU matrix between xyxy boxes."""
+    if len(boxes_a) == 0 or len(boxes_b) == 0:
+        return np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float32)
+
+    x1 = np.maximum(boxes_a[:, None, 0], boxes_b[None, :, 0])
+    y1 = np.maximum(boxes_a[:, None, 1], boxes_b[None, :, 1])
+    x2 = np.minimum(boxes_a[:, None, 2], boxes_b[None, :, 2])
+    y2 = np.minimum(boxes_a[:, None, 3], boxes_b[None, :, 3])
+
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    area_a = np.maximum(0.0, boxes_a[:, 2] - boxes_a[:, 0]) * np.maximum(
+        0.0, boxes_a[:, 3] - boxes_a[:, 1]
+    )
+    area_b = np.maximum(0.0, boxes_b[:, 2] - boxes_b[:, 0]) * np.maximum(
+        0.0, boxes_b[:, 3] - boxes_b[:, 1]
+    )
+    union = area_a[:, None] + area_b[None, :] - inter
+    return (inter / np.maximum(union, EPS)).astype(np.float32)
+
+
+def nms_numpy(boxes_xyxy: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> np.ndarray:
+    """Class-agnostic greedy NMS returning kept indices."""
+    if len(scores) == 0:
+        return np.zeros((0,), dtype=np.int64)
+    order = np.argsort(-scores)
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        ious = pairwise_iou_numpy(boxes_xyxy[i : i + 1], boxes_xyxy[order[1:]])[0]
+        order = order[1:][ious <= iou_thresh]
+    return np.array(keep, dtype=np.int64)
+
+
+def softmax_numpy(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    x_shift = x - np.max(x, axis=axis, keepdims=True)
+    exp_x = np.exp(x_shift)
+    return exp_x / np.maximum(np.sum(exp_x, axis=axis, keepdims=True), EPS)
+
+
+def js_divergence_probs(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """Row-wise Jensen-Shannon divergence on normalized class distributions."""
+    p_norm = p / np.maximum(p.sum(axis=-1, keepdims=True), EPS)
+    q_norm = q / np.maximum(q.sum(axis=-1, keepdims=True), EPS)
+    m = 0.5 * (p_norm + q_norm)
+    kl_pm = np.sum(p_norm * np.log(np.clip(p_norm, EPS, 1.0) / np.clip(m, EPS, 1.0)), axis=-1)
+    kl_qm = np.sum(q_norm * np.log(np.clip(q_norm, EPS, 1.0) / np.clip(m, EPS, 1.0)), axis=-1)
+    return 0.5 * (kl_pm + kl_qm)
+
+
+def agg_stats(values: np.ndarray, prefix: str, include_sum: bool = False) -> dict[str, float]:
+    """Compute robust summary statistics over a 1D per-box uncertainty vector."""
+    if values.size == 0:
+        out = {
+            f"{prefix}_mean": 0.0,
+            f"{prefix}_max": 0.0,
+            f"{prefix}_std": 0.0,
+            f"{prefix}_q75": 0.0,
+            f"{prefix}_top3_mean": 0.0,
+        }
+        if include_sum:
+            out[f"{prefix}_sum"] = 0.0
+        return out
+
+    top3 = np.sort(values)[-min(3, values.size) :]
+    out = {
+        f"{prefix}_mean": float(np.mean(values)),
+        f"{prefix}_max": float(np.max(values)),
+        f"{prefix}_std": float(np.std(values)),
+        f"{prefix}_q75": float(np.percentile(values, 75)),
+        f"{prefix}_top3_mean": float(np.mean(top3)),
+    }
+    if include_sum:
+        out[f"{prefix}_sum"] = float(np.sum(values))
+    return out
+
+
+def compute_dfl_box_stats(dfl_logits: np.ndarray) -> dict[str, np.ndarray]:
+    """Compute per-anchor DFL localization uncertainty from [M, 4, reg_max] logits."""
+    # q: [M, 4, K]
+    q = softmax_numpy(dfl_logits, axis=-1)
+    k_bins = q.shape[-1]
+    bins = np.arange(k_bins, dtype=np.float32)[None, None, :]
+
+    # Per-edge entropy [M, 4]
+    edge_ent = -np.sum(q * np.log(np.clip(q, EPS, 1.0)), axis=-1)
+    # Per-edge expected bin & variance [M, 4]
+    mean_bin = np.sum(q * bins, axis=-1)
+    edge_var = np.sum(q * (bins - mean_bin[..., None]) ** 2, axis=-1)
+    # Peak sharpness uncertainty [M, 4]
+    edge_peak_unc = 1.0 - np.max(q, axis=-1)
+    # Boundary saturation mass (first + last bin) [M, 4]
+    edge_bound_mass = q[..., 0] + q[..., -1]
+
+    return {
+        "entropy": np.mean(edge_ent, axis=-1),
+        "variance": np.mean(edge_var, axis=-1),
+        "peak_unc": np.mean(edge_peak_unc, axis=-1),
+        "edge_asymmetry": np.max(edge_ent, axis=-1) - np.min(edge_ent, axis=-1),
+        "boundary_mass": np.mean(edge_bound_mass, axis=-1),
+    }
+
+
+def extract_prediction_features(
+    boxes_xyxy: np.ndarray,
+    probs: np.ndarray,
+    logits: np.ndarray,
+    dfl_logits: np.ndarray | None,
+    anchor_levels: np.ndarray,
+    imgsz: int,
+    conf_cand: float = 0.05,
+    nms_iou: float = 0.45,
+) -> tuple[dict[str, float], np.ndarray, dict[str, np.ndarray]]:
+    """Compute Families 2, 3, and 5 from raw dense anchor predictions.
+
+    Returns:
+        features: scalar tabular feature dict
+        class_max_conf: [nc] max predicted confidence per class
+        post_nms_bundle: dict of post-NMS boxes/probs for TTA consistency matching
+    """
+    nc = probs.shape[1]
+    max_probs = probs.max(axis=1)
+    class_max_conf = probs.max(axis=0).astype(np.float32)
+
+    features: dict[str, float] = {}
+
+    # --- Pre-NMS dense signals (critical proxy for false negatives & background confusion) ---
+    gray_mask = (max_probs >= 0.05) & (max_probs <= 0.35)
+    features["prenms_gray_zone_count"] = float(np.sum(gray_mask))
+    features["prenms_gray_zone_frac"] = float(np.mean(gray_mask))
+    features["prenms_max_prob"] = float(np.max(max_probs)) if max_probs.size else 0.0
+    features["prenms_max_logit"] = float(np.max(logits)) if logits.size else 0.0
+
+    top10_idx = np.argsort(-max_probs)[: min(10, len(max_probs))]
+    top20_idx = np.argsort(-max_probs)[: min(20, len(max_probs))]
+    p10 = np.clip(probs[top10_idx], EPS, 1.0 - EPS)
+    bce_ent_top10 = -np.sum(p10 * np.log(p10) + (1.0 - p10) * np.log(1.0 - p10), axis=1)
+    p10_sorted = np.sort(probs[top10_idx], axis=1)
+    margin10 = 1.0 - (p10_sorted[:, -1] - (p10_sorted[:, -2] if nc >= 2 else 0.0))
+    features["prenms_top10_bce_entropy_mean"] = float(np.mean(bce_ent_top10))
+    features["prenms_top10_margin_unc_mean"] = float(np.mean(margin10))
+    features["prenms_top20_logit_abs_mean"] = float(np.mean(np.abs(logits[top20_idx])))
+
+    if dfl_logits is not None and dfl_logits.shape[-1] > 1:
+        dfl_top10 = compute_dfl_box_stats(dfl_logits[top10_idx])
+        features["prenms_top10_dfl_entropy_mean"] = float(np.mean(dfl_top10["entropy"]))
+        features["prenms_top10_dfl_variance_mean"] = float(np.mean(dfl_top10["variance"]))
+    else:
+        features["prenms_top10_dfl_entropy_mean"] = 0.0
+        features["prenms_top10_dfl_variance_mean"] = 0.0
+
+    # --- Candidate filtering & NMS ---
+    cand_idx = np.where(max_probs >= conf_cand)[0]
+    if cand_idx.size > 1000:
+        sub_order = np.argsort(-max_probs[cand_idx])[:1000]
+        cand_idx = cand_idx[sub_order]
+
+    cand_boxes = boxes_xyxy[cand_idx]
+    cand_scores = max_probs[cand_idx]
+    keep_local = nms_numpy(cand_boxes, cand_scores, iou_thresh=nms_iou)
+    kept_idx = cand_idx[keep_local]
+
+    kept_boxes = boxes_xyxy[kept_idx]
+    kept_probs = probs[kept_idx]
+    kept_logits = logits[kept_idx]
+    kept_scores = max_probs[kept_idx]
+    kept_levels = anchor_levels[kept_idx]
+    kept_cls = np.argmax(kept_probs, axis=1) if len(kept_idx) else np.zeros((0,), dtype=np.int64)
+
+    # --- Family 2: Post-NMS Classification BCE Uncertainty ---
+    if len(kept_idx) > 0:
+        kp_clip = np.clip(kept_probs, EPS, 1.0 - EPS)
+        bce_ent = -np.sum(
+            kp_clip * np.log(kp_clip) + (1.0 - kp_clip) * np.log(1.0 - kp_clip), axis=1
+        )
+        p_norm = kept_probs / np.maximum(np.sum(kept_probs, axis=1, keepdims=True), EPS)
+        shannon_ent = -np.sum(p_norm * np.log(np.clip(p_norm, EPS, 1.0)), axis=1)
+        least_conf = 1.0 - kept_scores
+        kp_sorted = np.sort(kept_probs, axis=1)
+        margin_unc = 1.0 - (kp_sorted[:, -1] - (kp_sorted[:, -2] if nc >= 2 else 0.0))
+        kl_sorted = np.sort(kept_logits, axis=1)
+        logit_margin = kl_sorted[:, -1] - (kl_sorted[:, -2] if nc >= 2 else 0.0)
+    else:
+        bce_ent = np.zeros((0,), dtype=np.float32)
+        shannon_ent = np.zeros((0,), dtype=np.float32)
+        least_conf = np.zeros((0,), dtype=np.float32)
+        margin_unc = np.zeros((0,), dtype=np.float32)
+        logit_margin = np.zeros((0,), dtype=np.float32)
+
+    features.update(agg_stats(bce_ent, "cls_bce_ent", include_sum=True))
+    features.update(agg_stats(shannon_ent, "cls_shannon_ent", include_sum=True))
+    features.update(agg_stats(least_conf, "cls_least_conf", include_sum=False))
+    features.update(agg_stats(margin_unc, "cls_margin_unc", include_sum=False))
+    features["cls_logit_margin_mean"] = float(np.mean(logit_margin)) if logit_margin.size else 0.0
+    features["cls_logit_margin_min"] = float(np.min(logit_margin)) if logit_margin.size else 0.0
+
+    # --- Family 3: Native YOLO DFL Localization Uncertainty ---
+    if len(kept_idx) > 0 and dfl_logits is not None and dfl_logits.shape[-1] > 1:
+        dfl_stats = compute_dfl_box_stats(dfl_logits[kept_idx])
+        dfl_ent = dfl_stats["entropy"]
+        dfl_var = dfl_stats["variance"]
+        dfl_peak = dfl_stats["peak_unc"]
+        dfl_asym = dfl_stats["edge_asymmetry"]
+        dfl_bound = dfl_stats["boundary_mass"]
+        joint_lc_dfl = least_conf * dfl_ent
+        joint_bce_dfl = bce_ent * np.sqrt(np.maximum(dfl_var, 0.0))
+    else:
+        dfl_ent = np.zeros((0,), dtype=np.float32)
+        dfl_var = np.zeros((0,), dtype=np.float32)
+        dfl_peak = np.zeros((0,), dtype=np.float32)
+        dfl_asym = np.zeros((0,), dtype=np.float32)
+        dfl_bound = np.zeros((0,), dtype=np.float32)
+        joint_lc_dfl = np.zeros((0,), dtype=np.float32)
+        joint_bce_dfl = np.zeros((0,), dtype=np.float32)
+
+    features.update(agg_stats(dfl_ent, "dfl_ent", include_sum=False))
+    features.update(agg_stats(dfl_var, "dfl_var", include_sum=False))
+    features["dfl_peak_unc_mean"] = float(np.mean(dfl_peak)) if dfl_peak.size else 0.0
+    features["dfl_peak_unc_max"] = float(np.max(dfl_peak)) if dfl_peak.size else 0.0
+    features["dfl_edge_asym_mean"] = float(np.mean(dfl_asym)) if dfl_asym.size else 0.0
+    features["dfl_edge_asym_max"] = float(np.max(dfl_asym)) if dfl_asym.size else 0.0
+    features["dfl_bound_mass_mean"] = float(np.mean(dfl_bound)) if dfl_bound.size else 0.0
+    features["dfl_bound_mass_max"] = float(np.max(dfl_bound)) if dfl_bound.size else 0.0
+    features["joint_lc_x_dfl_ent_mean"] = float(np.mean(joint_lc_dfl)) if joint_lc_dfl.size else 0.0
+    features["joint_lc_x_dfl_ent_max"] = float(np.max(joint_lc_dfl)) if joint_lc_dfl.size else 0.0
+    features["joint_bce_x_dfl_std_mean"] = (
+        float(np.mean(joint_bce_dfl)) if joint_bce_dfl.size else 0.0
+    )
+    features["joint_bce_x_dfl_std_max"] = (
+        float(np.max(joint_bce_dfl)) if joint_bce_dfl.size else 0.0
+    )
+
+    # --- Family 5: Multi-threshold counts, NMS competition, geometry & class diversity ---
+    n_005 = int(np.sum(kept_scores >= 0.05))
+    n_010 = int(np.sum(kept_scores >= 0.10))
+    n_025 = int(np.sum(kept_scores >= 0.25))
+    n_050 = int(np.sum(kept_scores >= 0.50))
+    n_ambig = int(np.sum((kept_scores >= 0.05) & (kept_scores < 0.25)))
+
+    features["n_det_005"] = float(n_005)
+    features["n_det_010"] = float(n_010)
+    features["n_det_025"] = float(n_025)
+    features["n_det_050"] = float(n_050)
+    features["ratio_ambig_to_conf"] = float(n_ambig / (n_050 + 1.0))
+
+    # Pre-NMS cluster competition
+    if len(kept_boxes) > 0 and len(cand_boxes) > 0:
+        iou_kept_cand = pairwise_iou_numpy(kept_boxes, cand_boxes)
+        cluster_sizes = []
+        cluster_iou_stds = []
+        cluster_score_stds = []
+        for i in range(len(kept_boxes)):
+            members = np.where(iou_kept_cand[i] >= 0.5)[0]
+            cluster_sizes.append(float(len(members)))
+            if len(members) > 1:
+                cluster_iou_stds.append(float(np.std(iou_kept_cand[i, members])))
+                cluster_score_stds.append(float(np.std(cand_scores[members])))
+            else:
+                cluster_iou_stds.append(0.0)
+                cluster_score_stds.append(0.0)
+        features["nms_cluster_size_mean"] = float(np.mean(cluster_sizes))
+        features["nms_cluster_size_max"] = float(np.max(cluster_sizes))
+        features["nms_cluster_iou_std_mean"] = float(np.mean(cluster_iou_stds))
+        features["nms_cluster_score_std_mean"] = float(np.mean(cluster_score_stds))
+    else:
+        features["nms_cluster_size_mean"] = 0.0
+        features["nms_cluster_size_max"] = 0.0
+        features["nms_cluster_iou_std_mean"] = 0.0
+        features["nms_cluster_score_std_mean"] = 0.0
+
+    # Crowding (pairwise IoU among kept boxes)
+    if len(kept_boxes) >= 2:
+        pair_iou = pairwise_iou_numpy(kept_boxes, kept_boxes)
+        upper = pair_iou[np.triu_indices(len(kept_boxes), k=1)]
+        features["crowding_pair_iou_mean"] = float(np.mean(upper))
+        features["crowding_pair_iou_max"] = float(np.max(upper))
+    else:
+        features["crowding_pair_iou_mean"] = 0.0
+        features["crowding_pair_iou_max"] = 0.0
+
+    # Geometry & pyramid scale distribution
+    canvas_area = float(imgsz * imgsz)
+    if len(kept_boxes) > 0:
+        areas = (
+            np.maximum(0.0, kept_boxes[:, 2] - kept_boxes[:, 0])
+            * np.maximum(0.0, kept_boxes[:, 3] - kept_boxes[:, 1])
+            / canvas_area
+        )
+        features["box_area_mean"] = float(np.mean(areas))
+        features["box_area_min"] = float(np.min(areas))
+        features["box_area_max"] = float(np.max(areas))
+        features["box_area_std"] = float(np.std(areas))
+        features["small_box_frac"] = float(np.mean(areas < 0.01))
+        features["fg_coverage_sum"] = float(np.clip(np.sum(areas), 0.0, 5.0))
+        features["frac_det_p3"] = float(np.mean(kept_levels == 0))
+        features["frac_det_p4"] = float(np.mean(kept_levels == 1))
+        features["frac_det_p5"] = float(np.mean(kept_levels == 2))
+
+        _, cls_counts = np.unique(kept_cls, return_counts=True)
+        cls_freq = cls_counts.astype(np.float32) / float(len(kept_cls))
+        features["n_unique_classes"] = float(len(cls_counts))
+        features["class_dist_entropy"] = float(-np.sum(cls_freq * np.log(np.clip(cls_freq, EPS, 1.0))))
+    else:
+        for k in (
+            "box_area_mean",
+            "box_area_min",
+            "box_area_max",
+            "box_area_std",
+            "small_box_frac",
+            "fg_coverage_sum",
+            "frac_det_p3",
+            "frac_det_p4",
+            "frac_det_p5",
+            "n_unique_classes",
+            "class_dist_entropy",
+        ):
+            features[k] = 0.0
+
+    post_nms_bundle = {
+        "boxes_xyxy": kept_boxes,
+        "probs": kept_probs,
+        "scores": kept_scores,
+    }
+    return features, class_max_conf, post_nms_bundle
+
+
+def compute_tta_consistency_features(
+    orig_bundle: dict[str, np.ndarray],
+    flip_bundle: dict[str, np.ndarray],
+    emb_p4_orig: np.ndarray,
+    emb_p4_flip: np.ndarray,
+    emb_p5_orig: np.ndarray,
+    emb_p5_flip: np.ndarray,
+    imgsz: int,
+    conf_thresh: float = 0.15,
+    match_iou_thresh: float = 0.30,
+) -> dict[str, float]:
+    """Family 4: Horizontal-flip TTA epistemic consistency features."""
+    orig_mask = orig_bundle["scores"] >= conf_thresh
+    flip_mask = flip_bundle["scores"] >= conf_thresh
+
+    b_orig = orig_bundle["boxes_xyxy"][orig_mask]
+    p_orig = orig_bundle["probs"][orig_mask]
+    b_flip = flip_bundle["boxes_xyxy"][flip_mask].copy()
+    p_flip = flip_bundle["probs"][flip_mask]
+
+    # Un-flip x coordinates back to original frame
+    if len(b_flip) > 0:
+        x1_old = b_flip[:, 0].copy()
+        x2_old = b_flip[:, 2].copy()
+        b_flip[:, 0] = float(imgsz) - x2_old
+        b_flip[:, 2] = float(imgsz) - x1_old
+
+    n_o = len(b_orig)
+    n_f = len(b_flip)
+
+    # Greedy one-to-one matching by highest IoU
+    matched_ious: list[float] = []
+    matched_o_idx: list[int] = []
+    matched_f_idx: list[int] = []
+
+    if n_o > 0 and n_f > 0:
+        iou_mat = pairwise_iou_numpy(b_orig, b_flip)
+        used_o: set[int] = set()
+        used_f: set[int] = set()
+        flat_order = np.argsort(-iou_mat.ravel())
+        for flat_i in flat_order:
+            i = int(flat_i // n_f)
+            j = int(flat_i % n_f)
+            val = float(iou_mat[i, j])
+            if val < match_iou_thresh:
+                break
+            if i in used_o or j in used_f:
+                continue
+            used_o.add(i)
+            used_f.add(j)
+            matched_ious.append(val)
+            matched_o_idx.append(i)
+            matched_f_idx.append(j)
+
+    n_matched = len(matched_ious)
+    denom = n_o + n_f
+    unmatched_rate = float((denom - 2 * n_matched) / denom) if denom > 0 else 0.0
+
+    if n_matched > 0:
+        iou_arr = np.array(matched_ious, dtype=np.float32)
+        loc_instab_mean = float(np.mean(1.0 - iou_arr))
+        loc_instab_max = float(np.max(1.0 - iou_arr))
+        js_vals = js_divergence_probs(p_orig[matched_o_idx], p_flip[matched_f_idx])
+        l1_vals = np.mean(np.abs(p_orig[matched_o_idx] - p_flip[matched_f_idx]), axis=1)
+        cls_js_mean = float(np.mean(js_vals))
+        cls_js_max = float(np.max(js_vals))
+        cls_l1_mean = float(np.mean(l1_vals))
+    else:
+        # If one view had detections and the other had none -> maximal instability
+        loc_instab_mean = 1.0 if denom > 0 else 0.0
+        loc_instab_max = 1.0 if denom > 0 else 0.0
+        cls_js_mean = math.log(2.0) if denom > 0 else 0.0
+        cls_js_max = math.log(2.0) if denom > 0 else 0.0
+        cls_l1_mean = 0.0
+
+    def _cos_dist(a: np.ndarray, b: np.ndarray) -> float:
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na < EPS or nb < EPS:
+            return 0.0
+        return float(1.0 - np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+
+    return {
+        "tta_loc_instability_mean": loc_instab_mean,
+        "tta_loc_instability_max": loc_instab_max,
+        "tta_cls_js_div_mean": cls_js_mean,
+        "tta_cls_js_div_max": cls_js_max,
+        "tta_cls_l1_mean": cls_l1_mean,
+        "tta_unmatched_rate": unmatched_rate,
+        "tta_det_count_diff": float(abs(n_o - n_f)),
+        "tta_emb_p4_cos_dist": _cos_dist(emb_p4_orig, emb_p4_flip),
+        "tta_emb_p5_cos_dist": _cos_dist(emb_p5_orig, emb_p5_flip),
+    }
+
+
+def compute_neck_features(
+    neck_arrays: list[np.ndarray],
+) -> tuple[dict[str, float], list[np.ndarray]]:
+    """Family 1: Multi-scale Neck P3/P4/P5 embeddings (GAP+GMP) & scalar energy stats."""
+    features: dict[str, float] = {}
+    embeddings: list[np.ndarray] = []
+    scale_norms: list[float] = []
+
+    for idx, feat in enumerate(neck_arrays):
+        # feat shape: [C, H, W]
+        tag = f"p{idx + 3}"
+        gap = np.mean(feat, axis=(1, 2)).astype(np.float32)
+        gmp = np.max(feat, axis=(1, 2)).astype(np.float32)
+        emb = np.concatenate([gap, gmp], axis=0)
+        embeddings.append(emb)
+
+        spatial_l2 = np.linalg.norm(feat, axis=0)  # [H, W]
+        ch_energy = np.mean(feat * feat, axis=(1, 2))
+        ch_prob = ch_energy / np.maximum(np.sum(ch_energy), EPS)
+        ch_ent = float(-np.sum(ch_prob * np.log(np.clip(ch_prob, EPS, 1.0))))
+        mean_l2 = float(np.mean(spatial_l2))
+        scale_norms.append(mean_l2)
+
+        features[f"neck_{tag}_mean"] = float(np.mean(feat))
+        features[f"neck_{tag}_std"] = float(np.std(feat))
+        features[f"neck_{tag}_l2_mean"] = mean_l2
+        features[f"neck_{tag}_l2_max"] = float(np.max(spatial_l2))
+        features[f"neck_{tag}_ch_entropy"] = ch_ent
+
+    denom = max(scale_norms[-1], EPS) if scale_norms else 1.0
+    features["neck_p3_to_p5_norm_ratio"] = (
+        float(scale_norms[0] / denom) if len(scale_norms) >= 3 else 0.0
+    )
+    features["neck_p4_to_p5_norm_ratio"] = (
+        float(scale_norms[1] / denom) if len(scale_norms) >= 3 else 0.0
+    )
+    return features, embeddings
+
+
+def compute_novelty_and_badge_features(
+    emb_p4: np.ndarray,
+    emb_p5: np.ndarray,
+    splits: list[str],
+    bce_ent_mean: np.ndarray,
+    dfl_ent_mean: np.ndarray,
+    ref_emb_concat: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Family 6: Cosine k-NN novelty vs train pool (leave-one-out for train) & BADGE proxy."""
+    emb_cat = np.concatenate([emb_p4, emb_p5], axis=1).astype(np.float32)
+    norms = np.linalg.norm(emb_cat, axis=1, keepdims=True)
+    emb_unit = emb_cat / np.maximum(norms, EPS)
+
+    n = len(splits)
+    if ref_emb_concat is not None:
+        ref_norms = np.linalg.norm(ref_emb_concat, axis=1, keepdims=True)
+        ref_unit = ref_emb_concat / np.maximum(ref_norms, EPS)
+        use_loo = False
+    else:
+        train_mask = np.array([s == "train" for s in splits], dtype=bool)
+        ref_indices = np.where(train_mask)[0]
+        if len(ref_indices) == 0:
+            ref_indices = np.arange(n)
+        ref_unit = emb_unit[ref_indices]
+        use_loo = True
+
+    sim_mat = np.clip(emb_unit @ ref_unit.T, -1.0, 1.0)
+    dist_mat = 1.0 - sim_mat
+
+    d_1nn = np.zeros(n, dtype=np.float32)
+    d_5nn = np.zeros(n, dtype=np.float32)
+
+    if use_loo:
+        train_idx_to_col = {int(idx): col for col, idx in enumerate(ref_indices)}
+    else:
+        train_idx_to_col = {}
+
+    for i in range(n):
+        row = dist_mat[i].copy()
+        if i in train_idx_to_col and len(row) > 1:
+            row[train_idx_to_col[i]] = np.inf
+        sorted_d = np.sort(row)
+        finite_d = sorted_d[np.isfinite(sorted_d)]
+        if finite_d.size > 0:
+            d_1nn[i] = float(finite_d[0])
+            d_5nn[i] = float(np.mean(finite_d[: min(5, finite_d.size)]))
+
+    raw_norms = norms[:, 0].astype(np.float32)
+    return {
+        "novelty_cos_1nn": d_1nn,
+        "novelty_cos_5nn_mean": d_5nn,
+        "badge_proxy_bce": raw_norms * bce_ent_mean.astype(np.float32),
+        "badge_proxy_dfl": raw_norms * dfl_ent_mean.astype(np.float32),
+    }
+
+
+# ---------------------------------------------------------------------------
+# PyTorch / Ultralytics extraction pipeline
+# ---------------------------------------------------------------------------
+
+
+def load_rgb_image(img_path: Path) -> np.ndarray:
+    try:
+        import cv2
+
+        bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f"Failed to read image: {img_path}")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    except ImportError:
+        from PIL import Image
+
+        return np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
+
+
+def load_yolo_labels(lbl_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read YOLO txt label file -> (cls_ids [M], xywh_norm [M, 4])."""
+    if not lbl_path.is_file():
+        return np.zeros((0,), dtype=np.float32), np.zeros((0, 4), dtype=np.float32)
+    cls_list: list[float] = []
+    box_list: list[list[float]] = []
+    for line in lbl_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 5:
+            cls_list.append(float(parts[0]))
+            box_list.append([float(x) for x in parts[1:5]])
+    if not cls_list:
+        return np.zeros((0,), dtype=np.float32), np.zeros((0, 4), dtype=np.float32)
+    return np.array(cls_list, dtype=np.float32), np.array(box_list, dtype=np.float32)
+
+
+def unpack_head_outputs(
+    preds: Any,
+    detect_head: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
+    """Unpack Ultralytics eval() output into numpy arrays across Ultralytics 8.3 & 8.4+."""
+    import torch
+
+    decoded, raw = preds if isinstance(preds, tuple) else (preds, None)
+    reg_max = int(getattr(detect_head, "reg_max", 16))
+    nc = int(getattr(detect_head, "nc", decoded.shape[1] - 4))
+
+    # Decoded boxes: [1, 4 + nc, A] -> xywh -> xyxy [A, 4]
+    dec = decoded[0].detach().float().cpu().numpy()  # [4 + nc, A]
+    xc, yc, bw, bh = dec[0], dec[1], dec[2], dec[3]
+    boxes_xyxy = np.stack(
+        [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0], axis=1
+    ).astype(np.float32)
+    probs = dec[4 : 4 + nc].T.astype(np.float32)  # [A, nc]
+
+    dfl_logits: np.ndarray | None = None
+    logits: np.ndarray
+    anchor_levels: np.ndarray
+
+    if isinstance(raw, dict):
+        if "one2many" in raw and isinstance(raw["one2many"], dict):
+            raw = raw["one2many"]
+        feats = raw["feats"]
+        raw_boxes = raw["boxes"][0].detach().float().cpu().numpy()  # [4*reg_max, A]
+        raw_scores = raw["scores"][0].detach().float().cpu().numpy()  # [nc, A]
+        logits = raw_scores.T.astype(np.float32)
+        if reg_max > 1:
+            dfl_logits = raw_boxes.T.reshape(-1, 4, reg_max).astype(np.float32)
+        level_sizes = [int(f.shape[2] * f.shape[3]) for f in feats]
+    elif isinstance(raw, (list, tuple)) and len(raw) > 0:
+        feats = raw
+        no = int(getattr(detect_head, "no", 4 * reg_max + nc))
+        cat = torch.cat([xi.view(xi.shape[0], no, -1) for xi in feats], dim=2)[0]
+        cat_np = cat.detach().float().cpu().numpy()  # [4*reg_max + nc, A]
+        raw_boxes = cat_np[: 4 * reg_max]
+        raw_scores = cat_np[4 * reg_max : 4 * reg_max + nc]
+        logits = raw_scores.T.astype(np.float32)
+        if reg_max > 1:
+            dfl_logits = raw_boxes.T.reshape(-1, 4, reg_max).astype(np.float32)
+        level_sizes = [int(f.shape[2] * f.shape[3]) for f in feats]
+    else:
+        # Fallback if raw predictions are unavailable
+        p_clip = np.clip(probs, EPS, 1.0 - EPS)
+        logits = np.log(p_clip / (1.0 - p_clip)).astype(np.float32)
+        level_sizes = [len(boxes_xyxy)]
+
+    anchor_levels = np.concatenate(
+        [np.full(sz, lvl, dtype=np.int32) for lvl, sz in enumerate(level_sizes)]
+    )
+    return boxes_xyxy, probs, logits, dfl_logits, anchor_levels
+
+
+def ensure_loss_hyp(raw_model: Any) -> None:
+    """Ensure raw_model.args is a SimpleNamespace with box, cls, dfl gains for v8DetectionLoss."""
+    args = getattr(raw_model, "args", None)
+    if isinstance(args, dict):
+        ns = SimpleNamespace(**args)
+    elif args is None:
+        ns = SimpleNamespace()
+    else:
+        ns = args
+
+    if not hasattr(ns, "box"):
+        ns.box = 7.5
+    if not hasattr(ns, "cls"):
+        ns.cls = 0.5
+    if not hasattr(ns, "dfl"):
+        ns.dfl = 1.5
+    raw_model.args = ns
+
+
+def extract_dataset_npz(
+    weights: Path,
+    data_dir: Path,
+    splits: list[str],
+    out_npz: Path,
+    imgsz: int = 640,
+    device_str: str = "",
+    use_tta: bool = True,
+    with_labels: bool = True,
+    ref_npz: Path | None = None,
+) -> Path:
+    import torch
+    from ultralytics import YOLO
+    from ultralytics.utils.loss import v8DetectionLoss
+
+    if not weights.is_file():
+        raise FileNotFoundError(f"Trained YOLO weights not found: {weights}")
+
+    device = torch.device(
+        device_str if device_str else ("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+
+    yolo = YOLO(str(weights))
+    raw_model = yolo.model.to(device).eval()
+    ensure_loss_hyp(raw_model)
+    criterion = v8DetectionLoss(raw_model) if with_labels else None
+    detect_head = raw_model.model[-1]
+
+    captured_neck: list[Any] = []
+
+    def _neck_pre_hook(_module: Any, inputs: tuple[Any, ...]) -> None:
+        captured_neck.clear()
+        feats = inputs[0]
+        if isinstance(feats, (list, tuple)):
+            captured_neck.extend(feats)
+
+    hook_handle = detect_head.register_forward_pre_hook(_neck_pre_hook)
+
+    # Collect target samples across requested splits
+    samples: list[tuple[str, str, Path, Path]] = []
+    for split in splits:
+        img_dir = data_dir / split / "images"
+        lbl_dir = data_dir / split / "labels"
+        if not img_dir.is_dir():
+            raise FileNotFoundError(f"Split images directory not found: {img_dir}")
+        for img_path in sorted(img_dir.iterdir()):
+            if img_path.is_file() and img_path.suffix.lower() in IMAGE_EXTENSIONS:
+                lbl_path = lbl_dir / f"{img_path.stem}.txt"
+                samples.append((split, img_path.stem, img_path, lbl_path))
+
+    if not samples:
+        raise ValueError(f"No images found under {data_dir} for splits={splits}")
+
+    print(
+        f"[extract] Model={weights.name} | device={device} | imgsz={imgsz} | "
+        f"TTA={use_tta} | labels={with_labels} | samples={len(samples)} ({splits})"
+    )
+
+    tabular_rows: list[dict[str, float]] = []
+    emb_p3_list: list[np.ndarray] = []
+    emb_p4_list: list[np.ndarray] = []
+    emb_p5_list: list[np.ndarray] = []
+    class_max_conf_list: list[np.ndarray] = []
+    loss_total_list: list[float] = []
+    loss_box_list: list[float] = []
+    loss_cls_list: list[float] = []
+    loss_dfl_list: list[float] = []
+    num_gt_list: list[int] = []
+    image_ids: list[str] = []
+    split_names: list[str] = []
+
+    try:
+        with torch.no_grad():
+            for idx, (split, img_id, img_path, lbl_path) in enumerate(samples, start=1):
+                img_rgb = load_rgb_image(img_path)
+                orig_hw = (img_rgb.shape[0], img_rgb.shape[1])
+                img_lb, scale, pad_left, pad_top = letterbox_numpy(img_rgb, imgsz=imgsz)
+
+                tensor_img = (
+                    torch.from_numpy(img_lb)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(device=device, dtype=torch.float32)
+                    / 255.0
+                )
+
+                # --- Forward pass (original view) ---
+                preds = raw_model(tensor_img)
+                neck_orig = [f[0].detach().float().cpu().numpy() for f in captured_neck]
+                neck_feats, neck_embs = compute_neck_features(neck_orig)
+                boxes_xyxy, probs, logits, dfl_logits, anchor_levels = unpack_head_outputs(
+                    preds, detect_head
+                )
+                pred_feats, cls_max_conf, orig_bundle = extract_prediction_features(
+                    boxes_xyxy=boxes_xyxy,
+                    probs=probs,
+                    logits=logits,
+                    dfl_logits=dfl_logits,
+                    anchor_levels=anchor_levels,
+                    imgsz=imgsz,
+                )
+
+                # --- Optional TTA Horizontal-Flip pass ---
+                if use_tta:
+                    tensor_flip = torch.flip(tensor_img, dims=[3])
+                    preds_flip = raw_model(tensor_flip)
+                    neck_flip = [f[0].detach().float().cpu().numpy() for f in captured_neck]
+                    _, neck_embs_flip = compute_neck_features(neck_flip)
+                    f_boxes, f_probs, f_logits, f_dfl, f_levels = unpack_head_outputs(
+                        preds_flip, detect_head
+                    )
+                    _, _, flip_bundle = extract_prediction_features(
+                        boxes_xyxy=f_boxes,
+                        probs=f_probs,
+                        logits=f_logits,
+                        dfl_logits=f_dfl,
+                        anchor_levels=f_levels,
+                        imgsz=imgsz,
+                    )
+                    tta_feats = compute_tta_consistency_features(
+                        orig_bundle=orig_bundle,
+                        flip_bundle=flip_bundle,
+                        emb_p4_orig=neck_embs[1],
+                        emb_p4_flip=neck_embs_flip[1],
+                        emb_p5_orig=neck_embs[2],
+                        emb_p5_flip=neck_embs_flip[2],
+                        imgsz=imgsz,
+                    )
+                else:
+                    tta_feats = {}
+
+                # --- Family 7: Image intrinsic complexity ---
+                img_feats = compute_image_complexity(img_rgb)
+
+                # --- Ground-truth per-image YOLO loss (target y) ---
+                if with_labels and criterion is not None:
+                    gt_cls_np, gt_xywh_np = load_yolo_labels(lbl_path)
+                    gt_lb_xywh = transform_gt_to_letterbox(
+                        gt_xywh_np, orig_hw, scale, pad_left, pad_top, imgsz
+                    )
+                    n_gt = int(len(gt_cls_np))
+                    batch = {
+                        "batch_idx": torch.zeros(n_gt, dtype=torch.float32, device=device),
+                        "cls": torch.from_numpy(gt_cls_np.reshape(n_gt, 1)).to(device),
+                        "bboxes": torch.from_numpy(gt_lb_xywh.reshape(n_gt, 4)).to(device),
+                    }
+                    _, loss_items = criterion(preds, batch)
+                    l_box = float(loss_items[0].item())
+                    l_cls = float(loss_items[1].item())
+                    l_dfl = float(loss_items[2].item())
+                    l_tot = l_box + l_cls + l_dfl
+                else:
+                    n_gt = -1
+                    l_box = l_cls = l_dfl = l_tot = float("nan")
+
+                row: dict[str, float] = {}
+                row.update(neck_feats)
+                row.update(pred_feats)
+                row.update(tta_feats)
+                row.update(img_feats)
+                tabular_rows.append(row)
+
+                emb_p3_list.append(neck_embs[0])
+                emb_p4_list.append(neck_embs[1])
+                emb_p5_list.append(neck_embs[2])
+                class_max_conf_list.append(cls_max_conf)
+                loss_total_list.append(l_tot)
+                loss_box_list.append(l_box)
+                loss_cls_list.append(l_cls)
+                loss_dfl_list.append(l_dfl)
+                num_gt_list.append(n_gt)
+                image_ids.append(img_id)
+                split_names.append(split)
+
+                if idx % 50 == 0 or idx == len(samples):
+                    print(f"  processed {idx:5d}/{len(samples)}", flush=True)
+    finally:
+        hook_handle.remove()
+
+    emb_p3 = np.stack(emb_p3_list, axis=0).astype(np.float32)
+    emb_p4 = np.stack(emb_p4_list, axis=0).astype(np.float32)
+    emb_p5 = np.stack(emb_p5_list, axis=0).astype(np.float32)
+    class_max_conf = np.stack(class_max_conf_list, axis=0).astype(np.float32)
+
+    # --- Family 6: Novelty (cosine k-NN vs train pool) & BADGE proxy ---
+    ref_emb_concat: np.ndarray | None = None
+    if ref_npz is not None:
+        ref_data = np.load(ref_npz, allow_pickle=False)
+        ref_splits = ref_data["splits"]
+        ref_train_mask = ref_splits == "train"
+        if np.any(ref_train_mask):
+            ref_emb_concat = np.concatenate(
+                [ref_data["emb_p4"][ref_train_mask], ref_data["emb_p5"][ref_train_mask]], axis=1
+            ).astype(np.float32)
+        else:
+            ref_emb_concat = np.concatenate([ref_data["emb_p4"], ref_data["emb_p5"]], axis=1).astype(
+                np.float32
+            )
+
+    bce_ent_mean_arr = np.array([r["cls_bce_ent_mean"] for r in tabular_rows], dtype=np.float32)
+    dfl_ent_mean_arr = np.array([r["dfl_ent_mean"] for r in tabular_rows], dtype=np.float32)
+    fam6 = compute_novelty_and_badge_features(
+        emb_p4=emb_p4,
+        emb_p5=emb_p5,
+        splits=split_names,
+        bce_ent_mean=bce_ent_mean_arr,
+        dfl_ent_mean=dfl_ent_mean_arr,
+        ref_emb_concat=ref_emb_concat,
+    )
+    for i, row in enumerate(tabular_rows):
+        for k, arr in fam6.items():
+            row[k] = float(arr[i])
+
+    feature_names = list(tabular_rows[0].keys())
+    X_tabular = np.array(
+        [[row[k] for k in feature_names] for row in tabular_rows], dtype=np.float32
+    )
+
+    y_loss_total = np.array(loss_total_list, dtype=np.float32)
+    y_loss_box = np.array(loss_box_list, dtype=np.float32)
+    y_loss_cls = np.array(loss_cls_list, dtype=np.float32)
+    y_loss_dfl = np.array(loss_dfl_list, dtype=np.float32)
+
+    metadata = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "weights": str(weights.resolve()),
+        "data_dir": str(data_dir.resolve()),
+        "splits": splits,
+        "imgsz": imgsz,
+        "use_tta": use_tta,
+        "with_labels": with_labels,
+        "ref_npz": str(ref_npz.resolve()) if ref_npz is not None else None,
+        "num_samples": len(samples),
+        "num_tabular_features": len(feature_names),
+        "emb_shapes": {
+            "emb_p3": list(emb_p3.shape),
+            "emb_p4": list(emb_p4.shape),
+            "emb_p5": list(emb_p5.shape),
+        },
+        "loss_gains": {
+            "box": float(raw_model.args.box),
+            "cls": float(raw_model.args.cls),
+            "dfl": float(raw_model.args.dfl),
+        },
+    }
+
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_npz,
+        X_tabular=X_tabular,
+        feature_names=np.array(feature_names),
+        emb_p3=emb_p3,
+        emb_p4=emb_p4,
+        emb_p5=emb_p5,
+        class_max_conf=class_max_conf,
+        y_loss_total=y_loss_total,
+        y_loss_box=y_loss_box,
+        y_loss_cls=y_loss_cls,
+        y_loss_dfl=y_loss_dfl,
+        num_gt_boxes=np.array(num_gt_list, dtype=np.int32),
+        image_ids=np.array(image_ids),
+        splits=np.array(split_names),
+        metadata_json=np.array(json.dumps(metadata)),
+    )
+
+    print("\n=== Extraction Complete ===")
+    print(f"Saved .npz:     {out_npz.resolve()}")
+    print(f"X_tabular:      {X_tabular.shape} ({len(feature_names)} features)")
+    print(f"Embeddings:     P3={emb_p3.shape}, P4={emb_p4.shape}, P5={emb_p5.shape}")
+    if with_labels:
+        for sp in splits:
+            m = np.array([s == sp for s in split_names])
+            print(
+                f"Loss [{sp:5s}]: total={np.mean(y_loss_total[m]):.4f} "
+                f"(box={np.mean(y_loss_box[m]):.4f}, "
+                f"cls={np.mean(y_loss_cls[m]):.4f}, "
+                f"dfl={np.mean(y_loss_dfl[m]):.4f})"
+            )
+
+    return out_npz
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Extract SOTA YOLO12n Active Learning features and per-image losses into a .npz file."
+    )
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        default=Path("runs/training/yolo12n/weights/best.pt"),
+        help="Path to trained YOLO12n weights (default: runs/training/yolo12n/weights/best.pt)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("data"),
+        help="Root data directory containing train/val/test splits (default: data)",
+    )
+    parser.add_argument(
+        "--splits",
+        nargs="+",
+        default=["train", "val"],
+        help="Splits to extract (default: train val)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("data/al_features_trainval.npz"),
+        help="Output .npz path (default: data/al_features_trainval.npz)",
+    )
+    parser.add_argument("--imgsz", type=int, default=640, help="Inference image size (default: 640)")
+    parser.add_argument("--device", type=str, default="", help="Device, e.g. '0' or 'cpu' (default: auto)")
+    parser.add_argument(
+        "--no-tta",
+        action="store_true",
+        help="Disable horizontal-flip TTA epistemic consistency features (2x faster)",
+    )
+    parser.add_argument(
+        "--no-labels",
+        action="store_true",
+        help="Skip ground-truth loss computation (for unlabeled test/pool extraction)",
+    )
+    parser.add_argument(
+        "--ref-npz",
+        type=Path,
+        default=None,
+        help="Optional reference .npz (train embeddings) for novelty distance when extracting test pool",
+    )
+    args = parser.parse_args()
+
+    extract_dataset_npz(
+        weights=args.weights,
+        data_dir=args.data_dir,
+        splits=args.splits,
+        out_npz=args.out,
+        imgsz=args.imgsz,
+        device_str=args.device,
+        use_tta=not args.no_tta,
+        with_labels=not args.no_labels,
+        ref_npz=args.ref_npz,
+    )
+
+
+if __name__ == "__main__":
+    main()

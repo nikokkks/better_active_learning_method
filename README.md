@@ -1,0 +1,236 @@
+# Better Active Learning Method — Object Detection (YOLO12n)
+
+Pipeline d'**Active Learning pour la détection d'objets** basé sur la **prédiction de loss** à partir d'un détecteur **YOLO12n** (Ultralytics) entraîné sur **PASCAL VOC 2007**.
+
+L'objectif est de dépasser les approches naïves d'Active Learning en combinant :
+1. Un benchmark standard, rapide à entraîner et reproductible (**PASCAL VOC 2007**, 9 963 images, 20 classes).
+2. Un extracteur complet de **7 familles de features 100 % label-free** issues de YOLO12n (embeddings multi-échelles Neck `P3/P4/P5`, incertitude BCE multi-label, **incertitude de localisation native DFL**, consistance épistémique **TTA H-Flip**, compétition pré-NMS & géométrie, nouveauté cosinus k-NN / proxy BADGE, complexité image) couplées aux **losses YOLO exactes par image** (`total`, `box`, `cls`, `dfl`).
+3. Un modèle de **Deep Learning multi-branches** (`YOLOLossPredictorNet`) entraîné sur `train + val` avec une **loss de ranking intra-split** (pour neutraliser le décalage d'overfitting entre `train` et `val`), évalué par **Spearman $\rho$ à chaque époque** et diagnostiqué par **moyenne glissante (Moving Average)** sur les images triées selon la loss prédite vs la loss réelle.
+
+---
+
+## Vue d'ensemble du pipeline
+
+```mermaid
+flowchart LR
+    A["1. download_voc2007.py<br/>datasets/voc2007/"] --> B["2. split_dataset.py<br/>data/{train,val,test}"]
+    B --> C["3. train_yolo12n.py<br/>runs/training/yolo12n/weights/best.pt"]
+    C --> D["4. extract_features_and_loss.py<br/>data/al_features_*.npz"]
+    D --> E["5. train_loss_predictor.py<br/>runs/loss_predictor/ (Spearman + MA + test_predictions.npz)"]
+```
+
+---
+
+## Arborescence du projet
+
+```text
+better_active_learning_method/
+├── README.md
+├── .gitignore
+├── scripts/
+│   ├── download_voc2007.py                         # Étape 1 : téléchargement & conversion VOC 2007 -> YOLO
+│   ├── split_dataset.py                            # Étape 2 : reset & split reproductible (200/50/reste)
+│   ├── training/
+│   │   └── train_yolo12n.py                        # Étape 3 : entraînement YOLO12n + sauvegarde best.pt
+│   └── active_learning/
+│       ├── extract_features_and_loss.py            # Étape 4 : extraction features + losses -> .npz
+│       └── train_loss_predictor.py                 # Étape 5 : prédicteur de loss DL + Spearman + graphiques MA
+├── datasets/                                       # (ignoré par Git) VOC 2007 brut au format YOLO
+├── data/                                           # (ignoré par Git) split actif + fichiers .npz
+└── runs/                                           # (ignoré par Git) poids, métriques et visualisations
+```
+
+---
+
+## Prérequis & Environnement Python
+
+Les étapes 1 et 2 fonctionnent avec la bibliothèque standard Python 3.  
+Les étapes 3, 4 et 5 nécessitent `torch` (CUDA), `ultralytics`, `numpy` et `matplotlib`.
+
+Exemple de création d'un environnement virtuel avec `uv` (Python 3.12 + PyTorch CUDA pour GPU NVIDIA récent) :
+
+```bash
+uv venv .venv --python 3.12
+source .venv/bin/activate
+
+# PyTorch CUDA (adapter cu128 selon votre GPU/driver, ex. RTX 5060 -> cu128)
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+uv pip install ultralytics numpy matplotlib
+```
+
+---
+
+## Recensement complet des commandes
+
+### Étape 1 — Télécharger et convertir PASCAL VOC 2007 (format YOLO)
+
+Télécharge les archives `VOCtrainval_06-Nov-2007.zip` (5 011 images) et `VOCtest_06-Nov-2007.zip` (4 952 images), convertit les annotations XML en labels YOLO normalisés (en filtrant `difficult=1`), nettoie les archives temporaires et génère les configurations YAML.
+
+```bash
+# Téléchargement par défaut dans datasets/voc2007/
+python3 scripts/download_voc2007.py
+
+# Options disponibles
+python3 scripts/download_voc2007.py --out datasets/voc2007 --keep-raw
+```
+
+**Sorties :** `datasets/voc2007/{images,labels}/{train,val,test}`, `datasets/voc2007/voc2007.yaml`, `datasets/voc2007/voc2007_trainval.yaml`.
+
+---
+
+### Étape 2 — Générer un split aléatoire reproductible (`data/train`, `data/val`, `data/test`)
+
+Supprime intégralement les anciennes données copiées dans `data/{train,val,test}` (ainsi que les caches `*.cache` YOLO), puis copie un nouveau tirage reproductible à partir de `datasets/voc2007` (**200** `train`, **50** `val`, **9 713** `test` par défaut).
+
+```bash
+# Split par défaut (200 train, 50 val, 9 713 test, graine 42)
+python3 scripts/split_dataset.py --seed 42
+
+# Changer la graine (nettoie automatiquement l'ancien split avant de recopier)
+python3 scripts/split_dataset.py --seed 123
+
+# Personnaliser les tailles de split
+python3 scripts/split_dataset.py --seed 42 --n-train 200 --n-val 50 --source datasets/voc2007 --dest data
+```
+
+**Sorties :** `data/{train,val,test}/{images,labels}`, `data/data.yaml`, `data/split_info.json`.
+
+---
+
+### Étape 3 — Entraîner YOLO12n et sauvegarder la meilleure époque
+
+Entraîne `yolo12n.pt` sur `data/train` et `data/val` via `data/data.yaml` et sauvegarde automatiquement `weights/best.pt` selon la métrique standard de détection d'objets **`mAP50-95`** (`metrics/mAP50-95(B)`).
+
+```bash
+# Entraînement standard (100 époques, imgsz=640, batch=16, patience=25)
+python scripts/training/train_yolo12n.py
+
+# Entraînement personnalisé avec copie du meilleur modèle vers un chemin fixe
+python scripts/training/train_yolo12n.py \
+  --data data/data.yaml \
+  --model yolo12n.pt \
+  --epochs 100 \
+  --imgsz 640 \
+  --batch 16 \
+  --patience 25 \
+  --seed 42 \
+  --project runs/training \
+  --name yolo12n \
+  --exist-ok \
+  --best-out runs/training/best_yolo12n.pt
+```
+
+**Sorties :**
+- `runs/training/yolo12n/weights/best.pt` (meilleure époque selon `mAP50-95`)
+- `runs/training/yolo12n/results.csv`
+- `runs/training/yolo12n/best_epoch_summary.json`
+
+---
+
+### Étape 4 — Extraire les features SOTA + losses exactes par image (`.npz`)
+
+Extrait **110 features tabulaires label-free** (7 familles : Neck `P3/P4/P5`, incertitude BCE pré/post-NMS, incertitude DFL 4 bords × 16 bins, consistance TTA H-Flip, compétition NMS & géométrie, nouveauté k-NN cosinus leave-one-out / BADGE-proxy, complexité image), les embeddings `emb_p3`/`emb_p4`/`emb_p5`, `class_max_conf` et les losses exactes (`y_loss_total`, `y_loss_box`, `y_loss_cls`, `y_loss_dfl`).
+
+```bash
+# 4a. Extraire train + val AVEC les losses réelles (pour entraîner le prédicteur de loss)
+python scripts/active_learning/extract_features_and_loss.py \
+  --weights runs/training/yolo12n/weights/best.pt \
+  --data-dir data \
+  --splits train val \
+  --out data/al_features_trainval.npz
+
+# 4b. Extraire le pool test SANS labels (mode Active Learning réel)
+python scripts/active_learning/extract_features_and_loss.py \
+  --weights runs/training/yolo12n/weights/best.pt \
+  --data-dir data \
+  --splits test \
+  --no-labels \
+  --ref-npz data/al_features_trainval.npz \
+  --out data/al_features_test.npz
+
+# 4c. (Optionnel — mode benchmark) Extraire test AVEC losses réelles pour évaluer Spearman et la Moving Average sur test
+python scripts/active_learning/extract_features_and_loss.py \
+  --weights runs/training/yolo12n/weights/best.pt \
+  --data-dir data \
+  --splits test \
+  --ref-npz data/al_features_trainval.npz \
+  --out data/al_features_test_eval.npz
+```
+
+> **Option de vitesse :** ajoutez `--no-tta` pour désactiver la passe H-Flip (inférence 2× plus rapide).
+
+**Contenu du `.npz` :** `X_tabular`, `feature_names`, `emb_p3`, `emb_p4`, `emb_p5`, `class_max_conf`, `y_loss_total`, `y_loss_box`, `y_loss_cls`, `y_loss_dfl`, `num_gt_boxes`, `image_ids`, `splits`, `metadata_json`.
+
+---
+
+### Étape 5 — Entraîner le modèle Deep Learning prédicteur de loss (`train + val` → `test`)
+
+Entraîne `YOLOLossPredictorNet` en validation croisée stratifiée (`K=5` folds par défaut) avec **ranking intra-split**, affiche le **score Spearman $\rho$ à chaque époque**, génère les **courbes de Moving Average glissante** (données triées par loss prédite vs loss réelle / Oracle) et produit les prédictions d'ensemble sur `test`.
+
+```bash
+# Entraînement 5-fold sur train+val + prédictions d'ensemble sur test
+python scripts/active_learning/train_loss_predictor.py \
+  --trainval-npz data/al_features_trainval.npz \
+  --test-npz data/al_features_test.npz \
+  --epochs 120 \
+  --batch-size 64 \
+  --lr 1e-3 \
+  --n-folds 5 \
+  --seed 42 \
+  --out-dir runs/loss_predictor
+
+# Mode benchmark avec évaluation complète + Moving Average sur le test labellisé
+python scripts/active_learning/train_loss_predictor.py \
+  --trainval-npz data/al_features_trainval.npz \
+  --test-npz data/al_features_test_eval.npz \
+  --epochs 120 \
+  --n-folds 5 \
+  --ma-window 200 \
+  --out-dir runs/loss_predictor_benchmark
+
+# Mode simple 1-fold (train -> val) sans K-fold
+python scripts/active_learning/train_loss_predictor.py \
+  --trainval-npz data/al_features_trainval.npz \
+  --n-folds 1 \
+  --epochs 120 \
+  --out-dir runs/loss_predictor_1fold
+```
+
+**Sorties dans `runs/loss_predictor/` :**
+- `fold_{1..K}_best.pt` : meilleurs checkpoints par fold (sélectionnés selon Spearman $\rho$ sur validation)
+- `spearman_per_epoch.png` : évolution du score Spearman $\rho$ et des losses à chaque époque
+- `moving_average_sorted_oof.png` & `moving_average_sorted_yolo_val.png` : moyenne glissante de la loss réelle triée par loss prédite vs Oracle + courbe de capture Top-$K$%
+- `moving_average_sorted_test.png` : même diagnostic sur `test` (si le `.npz` de test contient les losses réelles)
+- `test_predictions.npz` : scores de loss prédits (`pred_loss_total`, `pred_loss_total_std`, `box/cls/dfl`) et `sorted_desc_indices` pour sélectionner les images les plus informatives
+- `history_and_metrics.json` : historique complet par époque et résumé des métriques
+
+---
+
+## Exécution rapide bout-en-bout
+
+```bash
+# 1. Dataset & split
+python3 scripts/download_voc2007.py
+python3 scripts/split_dataset.py --seed 42
+
+# 2. Entraînement YOLO12n
+python scripts/training/train_yolo12n.py --epochs 100 --batch 16 --exist-ok
+
+# 3. Extraction des features & losses (.npz)
+python scripts/active_learning/extract_features_and_loss.py \
+  --weights runs/training/yolo12n/weights/best.pt \
+  --splits train val \
+  --out data/al_features_trainval.npz
+
+python scripts/active_learning/extract_features_and_loss.py \
+  --weights runs/training/yolo12n/weights/best.pt \
+  --splits test \
+  --ref-npz data/al_features_trainval.npz \
+  --out data/al_features_test_eval.npz
+
+# 4. Entraînement du prédicteur de loss + courbes Spearman & Moving Average
+python scripts/active_learning/train_loss_predictor.py \
+  --trainval-npz data/al_features_trainval.npz \
+  --test-npz data/al_features_test_eval.npz \
+  --epochs 120 --n-folds 5 --out-dir runs/loss_predictor
+```

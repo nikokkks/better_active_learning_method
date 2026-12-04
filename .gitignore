@@ -1,0 +1,23 @@
+# Datasets & model weights
+datasets/
+data/
+*.pt
+*.onnx
+*.zip
+*.tar
+*.tar.gz
+
+# Training outputs
+runs/
+wandb/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/

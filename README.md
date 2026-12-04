@@ -148,7 +148,7 @@ python scripts/active_learning/extract_features_and_loss.py \
   --ref-npz data/al_features_trainval.npz \
   --out data/al_features_test.npz
 
-# 4c. (Optionnel — mode benchmark) Extraire test AVEC losses réelles pour évaluer Spearman et la Moving Average sur test
+# 4c. Mode benchmark : extraire test AVEC losses réelles + évaluation complète (mAP50-95, mAP50, mAP75, P/R/F1, Spearman) loguée itérativement dans performances.csv
 python scripts/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
@@ -158,8 +158,10 @@ python scripts/active_learning/extract_features_and_loss.py \
 ```
 
 > **Option de vitesse :** ajoutez `--no-tta` pour désactiver la passe H-Flip (inférence 2× plus rapide).
+>
+> **Suivi itératif des performances (`performances.csv`) :** lors de l'extraction sur `test` avec labels (ou sur tout split labellisé si `--metrics-csv <chemin>` est précisé), le script calcule en une seule passe l'ensemble des métriques de détection Ultralytics (`mAP50_95`, `mAP50`, `mAP75`, `precision`, `recall`, `f1`, `fitness`, AP par classe, P/R/F1 par image à `conf >= 0.25`), les statistiques de loss (`total/box/cls/dfl`) et les corrélations **Spearman $\rho$**, puis ajoute une nouvelle ligne (`run_id` incrémenté automatiquement) dans `performances.csv` ainsi que le détail par classe dans `performances_per_class.csv`. Lorsque `train_loss_predictor.py` tourne ensuite sur le même `--test-npz`, il complète automatiquement la ligne correspondante dans `performances.csv` avec les scores `predictor_*` (Spearman $\rho$ OOF & Test, Pearson $r$, Kendall $\tau$, lift Top-10%, efficacité vs Oracle). Utilisez `--no-metrics-csv` pour désactiver l'écriture CSV.
 
-**Contenu du `.npz` :** `X_tabular`, `feature_names`, `emb_p3`, `emb_p4`, `emb_p5`, `class_max_conf`, `y_loss_total`, `y_loss_box`, `y_loss_cls`, `y_loss_dfl`, `num_gt_boxes`, `image_ids`, `splits`, `metadata_json`.
+**Contenu du `.npz` :** `X_tabular`, `feature_names`, `emb_p3`, `emb_p4`, `emb_p5`, `class_max_conf`, `y_loss_total`, `y_loss_box`, `y_loss_cls`, `y_loss_dfl`, `num_gt_boxes`, `image_ids`, `splits`, `metadata_json` (incluant `evaluation_metrics` et `per_class_metrics`).
 
 ---
 

@@ -44,6 +44,25 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from scripts.active_learning.metrics_logger import (
+        DEFAULT_METRICS_CSV,
+        append_per_class_rows,
+        append_performance_row,
+        count_dataset_splits,
+        get_al_round,
+        spearmanr_numpy,
+    )
+except ImportError:
+    from metrics_logger import (
+        DEFAULT_METRICS_CSV,
+        append_per_class_rows,
+        append_performance_row,
+        count_dataset_splits,
+        get_al_round,
+        spearmanr_numpy,
+    )
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 EPS = 1e-7
 
@@ -795,10 +814,15 @@ def extract_dataset_npz(
     use_tta: bool = True,
     with_labels: bool = True,
     ref_npz: Path | None = None,
+    metrics_csv: Path | None = None,
+    disable_metrics_csv: bool = False,
 ) -> Path:
     import torch
     from ultralytics import YOLO
+    from ultralytics.engine.validator import _match_iou
     from ultralytics.utils.loss import v8DetectionLoss
+    from ultralytics.utils.metrics import DetMetrics, box_iou
+    from ultralytics.utils.nms import non_max_suppression
 
     if not weights.is_file():
         raise FileNotFoundError(f"Trained YOLO weights not found: {weights}")
@@ -812,6 +836,19 @@ def extract_dataset_npz(
     ensure_loss_hyp(raw_model)
     criterion = v8DetectionLoss(raw_model) if with_labels else None
     detect_head = raw_model.model[-1]
+    end2end = bool(getattr(detect_head, "end2end", False))
+
+    model_names_raw = getattr(raw_model, "names", None)
+    if isinstance(model_names_raw, dict):
+        class_names = {int(k): str(v) for k, v in model_names_raw.items()}
+    elif isinstance(model_names_raw, (list, tuple)):
+        class_names = {i: str(v) for i, v in enumerate(model_names_raw)}
+    else:
+        nc_fallback = int(getattr(detect_head, "nc", 0))
+        class_names = {i: str(i) for i in range(nc_fallback)}
+
+    det_metrics = DetMetrics(names=class_names) if with_labels else None
+    iouv = np.linspace(0.5, 0.95, 10)
 
     captured_neck: list[Any] = []
 
@@ -853,6 +890,12 @@ def extract_dataset_npz(
     loss_cls_list: list[float] = []
     loss_dfl_list: list[float] = []
     num_gt_list: list[int] = []
+    img_p_025_list: list[float] = []
+    img_r_025_list: list[float] = []
+    img_f1_025_list: list[float] = []
+    tp_025_total = 0
+    fp_025_total = 0
+    fn_025_total = 0
     image_ids: list[str] = []
     split_names: list[str] = []
 
@@ -919,7 +962,7 @@ def extract_dataset_npz(
                 # --- Family 7: Image intrinsic complexity ---
                 img_feats = compute_image_complexity(img_rgb)
 
-                # --- Ground-truth per-image YOLO loss (target y) ---
+                # --- Ground-truth per-image YOLO loss (target y) + detection metrics ---
                 if with_labels and criterion is not None:
                     gt_cls_np, gt_xywh_np = load_yolo_labels(lbl_path)
                     gt_lb_xywh = transform_gt_to_letterbox(
@@ -948,6 +991,76 @@ def extract_dataset_npz(
                         l_cls = float(loss_items[1].item())
                         l_dfl = float(loss_items[2].item())
                     l_tot = l_box + l_cls + l_dfl
+
+                    # Exact Ultralytics NMS + 10-IoU matching in the same forward pass
+                    if det_metrics is not None:
+                        decoded = preds[0] if isinstance(preds, tuple) else preds
+                        nms_out = non_max_suppression(
+                            decoded,
+                            conf_thres=0.001,
+                            iou_thres=0.7,
+                            multi_label=True,
+                            max_det=300,
+                            end2end=end2end,
+                        )[0]
+                        pred_boxes = nms_out[:, :4]
+                        pred_conf = nms_out[:, 4].detach().cpu().numpy()
+                        pred_cls_t = nms_out[:, 5]
+                        pred_cls_np = pred_cls_t.detach().cpu().numpy()
+
+                        if n_gt > 0:
+                            xc = gt_lb_xywh[:, 0] * imgsz
+                            yc = gt_lb_xywh[:, 1] * imgsz
+                            bw = gt_lb_xywh[:, 2] * imgsz
+                            bh = gt_lb_xywh[:, 3] * imgsz
+                            gt_xyxy = np.stack(
+                                [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0],
+                                axis=1,
+                            ).astype(np.float32)
+                            gt_boxes_t = torch.from_numpy(gt_xyxy).to(device)
+                            gt_cls_t = torch.from_numpy(gt_cls_np).to(device)
+                        else:
+                            gt_boxes_t = torch.zeros((0, 4), dtype=torch.float32, device=device)
+                            gt_cls_t = torch.zeros((0,), dtype=torch.float32, device=device)
+
+                        if n_gt == 0 or len(pred_cls_t) == 0:
+                            tp_mat = np.zeros((len(pred_cls_t), len(iouv)), dtype=bool)
+                        else:
+                            iou_mat = (
+                                box_iou(gt_boxes_t, pred_boxes)
+                                * (gt_cls_t[:, None] == pred_cls_t)
+                            ).detach().cpu().numpy()
+                            tp_mat = _match_iou(iou_mat, iouv)
+
+                        det_metrics.update_stats(
+                            {
+                                "tp": tp_mat,
+                                "conf": pred_conf,
+                                "pred_cls": pred_cls_np,
+                                "target_cls": gt_cls_np,
+                                "target_img": np.unique(gt_cls_np),
+                                "im_name": f"{split}/{img_path.name}",
+                            }
+                        )
+
+                        # Per-image P/R/F1 at conf >= 0.25 and IoU >= 0.50
+                        mask_025 = pred_conf >= 0.25
+                        n_pred_025 = int(np.sum(mask_025))
+                        tp_img = int(np.sum(tp_mat[mask_025, 0])) if n_pred_025 > 0 else 0
+                        fp_img = n_pred_025 - tp_img
+                        fn_img = n_gt - tp_img
+                        tp_025_total += tp_img
+                        fp_025_total += fp_img
+                        fn_025_total += fn_img
+                        if n_pred_025 == 0 and n_gt == 0:
+                            p_img = r_img = f1_img = 1.0
+                        else:
+                            p_img = tp_img / n_pred_025 if n_pred_025 > 0 else 0.0
+                            r_img = tp_img / n_gt if n_gt > 0 else 0.0
+                            f1_img = (2.0 * p_img * r_img / (p_img + r_img)) if (p_img + r_img) > 0 else 0.0
+                        img_p_025_list.append(float(p_img))
+                        img_r_025_list.append(float(r_img))
+                        img_f1_025_list.append(float(f1_img))
                 else:
                     n_gt = -1
                     l_box = l_cls = l_dfl = l_tot = float("nan")
@@ -1020,8 +1133,102 @@ def extract_dataset_npz(
     y_loss_cls = np.array(loss_cls_list, dtype=np.float32)
     y_loss_dfl = np.array(loss_dfl_list, dtype=np.float32)
 
+    created_at_utc = datetime.now(timezone.utc).isoformat()
+    split_counts = count_dataset_splits(data_dir)
+    al_round = get_al_round(data_dir)
+
+    # --- Compute full evaluation metrics (mAP50-95, mAP50, mAP75, P, R, F1, losses, Spearman rho) ---
+    eval_metrics_summary: dict[str, Any] | None = None
+    per_class_summary: list[dict[str, Any]] = []
+    if with_labels and det_metrics is not None:
+        det_metrics.process()
+        per_class_summary = det_metrics.summary(decimals=6)
+
+        box_m = det_metrics.box
+        f1_arr = np.asarray(box_m.f1, dtype=np.float64)
+        ap_arr = np.asarray(box_m.ap, dtype=np.float64)
+
+        if per_class_summary:
+            worst_entry = min(per_class_summary, key=lambda r: float(r.get("mAP50-95", 0.0)))
+            best_entry = max(per_class_summary, key=lambda r: float(r.get("mAP50-95", 0.0)))
+            worst_class = str(worst_entry["Class"])
+            best_class = str(best_entry["Class"])
+            ap_min = float(np.min(ap_arr)) if ap_arr.size > 0 else float("nan")
+            ap_max = float(np.max(ap_arr)) if ap_arr.size > 0 else float("nan")
+            ap_std = float(np.std(ap_arr)) if ap_arr.size > 0 else float("nan")
+        else:
+            worst_class = ""
+            best_class = ""
+            ap_min = ap_max = ap_std = float("nan")
+
+        # Feature-vs-true-loss Spearman rho correlations
+        feat_idx = {name: i for i, name in enumerate(feature_names)}
+
+        def _feat_spearman(col_name: str) -> float:
+            if col_name not in feat_idx:
+                return float("nan")
+            return spearmanr_numpy(y_loss_total, X_tabular[:, feat_idx[col_name]])
+
+        best_feat_name = ""
+        best_feat_rho = float("nan")
+        best_abs_rho = -1.0
+        for col_i, col_name in enumerate(feature_names):
+            rho = spearmanr_numpy(y_loss_total, X_tabular[:, col_i])
+            if math.isfinite(rho) and abs(rho) > best_abs_rho:
+                best_abs_rho = abs(rho)
+                best_feat_rho = rho
+                best_feat_name = col_name
+
+        img_f1_arr = np.array(img_f1_025_list, dtype=np.float64)
+        spearman_loss_vs_err = spearmanr_numpy(y_loss_total, 1.0 - img_f1_arr)
+
+        eval_metrics_summary = {
+            "al_round": al_round,
+            "n_labeled_images": split_counts["labeled"],
+            "n_train_images": split_counts["train"],
+            "n_val_images": split_counts["val"],
+            "n_test_images": split_counts["test"],
+            "eval_splits": "+".join(splits),
+            "eval_images": len(samples),
+            "eval_instances": int(sum(max(0, n) for n in num_gt_list)),
+            "eval_classes_present": len(per_class_summary),
+            "mAP50_95": float(box_m.map),
+            "mAP50": float(box_m.map50),
+            "mAP75": float(box_m.map75),
+            "precision": float(box_m.mp),
+            "recall": float(box_m.mr),
+            "f1": float(f1_arr.mean()) if f1_arr.size > 0 else 0.0,
+            "fitness": float(det_metrics.fitness),
+            "ap50_95_min_class": ap_min,
+            "ap50_95_max_class": ap_max,
+            "ap50_95_std_class": ap_std,
+            "worst_class": worst_class,
+            "best_class": best_class,
+            "img_precision_at_025": float(np.mean(img_p_025_list)) if img_p_025_list else float("nan"),
+            "img_recall_at_025": float(np.mean(img_r_025_list)) if img_r_025_list else float("nan"),
+            "img_f1_at_025": float(np.mean(img_f1_025_list)) if img_f1_025_list else float("nan"),
+            "tp_at_025": int(tp_025_total),
+            "fp_at_025": int(fp_025_total),
+            "fn_at_025": int(fn_025_total),
+            "loss_total_mean": float(np.mean(y_loss_total)),
+            "loss_total_std": float(np.std(y_loss_total)),
+            "loss_total_median": float(np.median(y_loss_total)),
+            "loss_total_p90": float(np.percentile(y_loss_total, 90)),
+            "loss_box_mean": float(np.mean(y_loss_box)),
+            "loss_cls_mean": float(np.mean(y_loss_cls)),
+            "loss_dfl_mean": float(np.mean(y_loss_dfl)),
+            "spearman_loss_vs_img_error": spearman_loss_vs_err,
+            "spearman_best_feat_rho": best_feat_rho,
+            "spearman_best_feat_name": best_feat_name,
+            "spearman_cls_bce_ent": _feat_spearman("cls_bce_ent_mean"),
+            "spearman_dfl_ent": _feat_spearman("dfl_ent_mean"),
+            "spearman_tta_loc": _feat_spearman("tta_loc_instability_mean"),
+            "spearman_novelty_1nn": _feat_spearman("novelty_cos_1nn"),
+            "spearman_badge_bce": _feat_spearman("badge_proxy_bce"),
+        }
+
     metadata = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": created_at_utc,
         "weights": str(weights.resolve()),
         "data_dir": str(data_dir.resolve()),
         "splits": splits,
@@ -1041,6 +1248,8 @@ def extract_dataset_npz(
             "cls": float(raw_model.args.cls),
             "dfl": float(raw_model.args.dfl),
         },
+        "evaluation_metrics": eval_metrics_summary,
+        "per_class_metrics": per_class_summary,
     }
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -1066,7 +1275,7 @@ def extract_dataset_npz(
     print(f"Saved .npz:     {out_npz.resolve()}")
     print(f"X_tabular:      {X_tabular.shape} ({len(feature_names)} features)")
     print(f"Embeddings:     P3={emb_p3.shape}, P4={emb_p4.shape}, P5={emb_p5.shape}")
-    if with_labels:
+    if with_labels and eval_metrics_summary is not None:
         for sp in splits:
             m = np.array([s == sp for s in split_names])
             print(
@@ -1075,6 +1284,67 @@ def extract_dataset_npz(
                 f"cls={np.mean(y_loss_cls[m]):.4f}, "
                 f"dfl={np.mean(y_loss_dfl[m]):.4f})"
             )
+
+        em = eval_metrics_summary
+        print("\n=== Model Evaluation Metrics ===")
+        print(
+            f"Dataset:        AL round #{em['al_round']} | "
+            f"labeled={em['n_labeled_images']} (train={em['n_train_images']}, val={em['n_val_images']}) | "
+            f"eval [{em['eval_splits']}]={em['eval_images']} imgs, {em['eval_instances']} instances "
+            f"({em['eval_classes_present']} classes)"
+        )
+        print(
+            f"Detection:      mAP50-95={em['mAP50_95']:.4f} | mAP50={em['mAP50']:.4f} | "
+            f"mAP75={em['mAP75']:.4f} | P={em['precision']:.4f} | R={em['recall']:.4f} | "
+            f"F1={em['f1']:.4f} | fitness={em['fitness']:.4f}"
+        )
+        print(
+            f"Per-Image@0.25: P={em['img_precision_at_025']:.4f} | R={em['img_recall_at_025']:.4f} | "
+            f"F1={em['img_f1_at_025']:.4f} (TP={em['tp_at_025']}, FP={em['fp_at_025']}, FN={em['fn_at_025']})"
+        )
+        if em["worst_class"] and em["best_class"]:
+            print(
+                f"Class AP50-95:  min={em['ap50_95_min_class']:.4f} ({em['worst_class']}) | "
+                f"max={em['ap50_95_max_class']:.4f} ({em['best_class']}) | "
+                f"std={em['ap50_95_std_class']:.4f}"
+            )
+        print(
+            f"Spearman ρ:     loss vs (1-F1)={em['spearman_loss_vs_img_error']:.4f} | "
+            f"best_feat={em['spearman_best_feat_rho']:.4f} ({em['spearman_best_feat_name']})"
+        )
+        print(
+            f"                bce_ent={em['spearman_cls_bce_ent']:.4f} | "
+            f"dfl_ent={em['spearman_dfl_ent']:.4f} | "
+            f"tta_loc={em['spearman_tta_loc']:.4f} | "
+            f"novelty={em['spearman_novelty_1nn']:.4f} | "
+            f"badge={em['spearman_badge_bce']:.4f}"
+        )
+
+        should_log_csv = (not disable_metrics_csv) and (
+            metrics_csv is not None or "test" in splits
+        )
+        if should_log_csv:
+            csv_target = metrics_csv if metrics_csv is not None else DEFAULT_METRICS_CSV
+            row_to_log = {
+                **em,
+                "timestamp_utc": created_at_utc,
+                "weights": str(weights.resolve()),
+                "imgsz": imgsz,
+                "use_tta": use_tta,
+                "out_npz": str(out_npz.resolve()),
+            }
+            run_id = append_performance_row(csv_target, row_to_log)
+            per_class_path = append_per_class_rows(
+                metrics_csv=csv_target,
+                run_id=run_id,
+                timestamp_utc=created_at_utc,
+                al_round=em["al_round"],
+                n_labeled_images=em["n_labeled_images"],
+                eval_splits=em["eval_splits"],
+                per_class_summary=per_class_summary,
+            )
+            print(f"Logged run #{run_id} -> {csv_target.resolve()}")
+            print(f"Per-class CSV   -> {per_class_path.resolve()}")
 
     return out_npz
 
@@ -1125,6 +1395,21 @@ def main() -> None:
         default=None,
         help="Optional reference .npz (train embeddings) for novelty distance when extracting test pool",
     )
+    parser.add_argument(
+        "--metrics-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Iterative CSV path for logging model evaluation metrics "
+            "(default: auto-logs to performances.csv when extracting labeled 'test' split; "
+            "pass explicitly to log any labeled split)"
+        ),
+    )
+    parser.add_argument(
+        "--no-metrics-csv",
+        action="store_true",
+        help="Disable iterative CSV logging of evaluation metrics",
+    )
     args = parser.parse_args()
 
     extract_dataset_npz(
@@ -1137,6 +1422,8 @@ def main() -> None:
         use_tta=not args.no_tta,
         with_labels=not args.no_labels,
         ref_npz=args.ref_npz,
+        metrics_csv=args.metrics_csv,
+        disable_metrics_csv=args.no_metrics_csv,
     )
 
 

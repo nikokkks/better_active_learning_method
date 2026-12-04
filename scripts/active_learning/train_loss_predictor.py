@@ -40,6 +40,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from scripts.active_learning.metrics_logger import (
+        DEFAULT_METRICS_CSV,
+        kendalltau_b_numpy,
+        pearsonr_numpy,
+        top_k_capture_metrics,
+        update_or_append_predictor_metrics,
+    )
+except ImportError:
+    from metrics_logger import (
+        DEFAULT_METRICS_CSV,
+        kendalltau_b_numpy,
+        pearsonr_numpy,
+        top_k_capture_metrics,
+        update_or_append_predictor_metrics,
+    )
+
 EPS = 1e-8
 
 
@@ -354,6 +371,12 @@ def load_al_npz(npz_path: Path) -> dict[str, Any]:
         ],
         axis=1,
     )
+    meta_dict: dict[str, Any] = {}
+    if "metadata_json" in d:
+        try:
+            meta_dict = json.loads(str(d["metadata_json"].item()))
+        except Exception:
+            meta_dict = {}
     return {
         "X_tabular": d["X_tabular"].astype(np.float32),
         "feature_names": [str(f) for f in d["feature_names"].tolist()],
@@ -365,6 +388,7 @@ def load_al_npz(npz_path: Path) -> dict[str, Any]:
         "splits_str": splits_str,
         "split_ids": split_ids,
         "image_ids": [str(x) for x in d["image_ids"].tolist()],
+        "metadata": meta_dict,
     }
 
 
@@ -661,6 +685,8 @@ def train_and_evaluate(
     seed: int = 42,
     ma_window: int | None = None,
     device_str: str = "",
+    metrics_csv: Path | None = None,
+    disable_metrics_csv: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -975,6 +1001,10 @@ def train_and_evaluate(
             te_rho_box = spearmanr_score(te["y_mat"][:, 1], te_mean[:, 1])
             te_rho_cls = spearmanr_score(te["y_mat"][:, 2], te_mean[:, 2])
             te_rho_dfl = spearmanr_score(te["y_mat"][:, 3], te_mean[:, 3])
+            te_pearson_total = pearsonr_numpy(te["y_mat"][:, 0], te_mean[:, 0])
+            te_kendall_total = kendalltau_b_numpy(te["y_mat"][:, 0], te_mean[:, 0])
+            te_top10 = top_k_capture_metrics(te["y_mat"][:, 0], te_mean[:, 0], frac=0.10)
+            te_top20 = top_k_capture_metrics(te["y_mat"][:, 0], te_mean[:, 0], frac=0.20)
             ma_te_stats = plot_moving_average_sorted(
                 y_true=te["y_mat"][:, 0],
                 y_pred=te_mean[:, 0],
@@ -988,6 +1018,11 @@ def train_and_evaluate(
                     "spearman_box": te_rho_box,
                     "spearman_cls": te_rho_cls,
                     "spearman_dfl": te_rho_dfl,
+                    "pearson_total": te_pearson_total,
+                    "kendall_total": te_kendall_total,
+                    "top10_lift": te_top10["lift_vs_random"],
+                    "top10_oracle_capture_ratio": te_top10["oracle_capture_ratio"],
+                    "top20_oracle_capture_ratio": te_top20["oracle_capture_ratio"],
                     "moving_average_stats": ma_te_stats,
                 }
             )
@@ -1031,7 +1066,56 @@ def train_and_evaluate(
                 f"cls={test_summary['spearman_cls']:.4f}, "
                 f"dfl={test_summary['spearman_dfl']:.4f})"
             )
+            print(
+                f"Test Ensemble Rank/Gain:    Pearson r={test_summary['pearson_total']:.4f} | "
+                f"Kendall τ={test_summary['kendall_total']:.4f} | "
+                f"Top-10% lift={test_summary['top10_lift']:.2f}x "
+                f"(Oracle eff: Top-10%={test_summary['top10_oracle_capture_ratio']*100:.1f}%, "
+                f"Top-20%={test_summary['top20_oracle_capture_ratio']*100:.1f}%)"
+            )
     print(f"Plots saved in:             {out_dir.resolve()}")
+
+    if not disable_metrics_csv:
+        csv_target = metrics_csv if metrics_csv is not None else DEFAULT_METRICS_CSV
+        predictor_row: dict[str, Any] = {
+            "predictor_oof_spearman_total": oof_rho_total,
+            "predictor_oof_spearman_box": oof_rho_box,
+            "predictor_oof_spearman_cls": oof_rho_cls,
+            "predictor_oof_spearman_dfl": oof_rho_dfl,
+            "predictor_oof_spearman_yolo_val": oof_rho_yolo_val,
+        }
+        if test_summary and "spearman_total" in test_summary:
+            predictor_row.update(
+                {
+                    "predictor_test_spearman_total": test_summary["spearman_total"],
+                    "predictor_test_spearman_box": test_summary["spearman_box"],
+                    "predictor_test_spearman_cls": test_summary["spearman_cls"],
+                    "predictor_test_spearman_dfl": test_summary["spearman_dfl"],
+                    "predictor_test_pearson_total": test_summary["pearson_total"],
+                    "predictor_test_kendall_total": test_summary["kendall_total"],
+                    "predictor_test_top10_lift": test_summary["top10_lift"],
+                    "predictor_test_top10_oracle_ratio": test_summary["top10_oracle_capture_ratio"],
+                    "predictor_test_top20_oracle_ratio": test_summary["top20_oracle_capture_ratio"],
+                }
+            )
+
+        fallback_meta: dict[str, Any] = {}
+        if te is not None and isinstance(te.get("metadata"), dict):
+            te_meta = te["metadata"]
+            if isinstance(te_meta.get("evaluation_metrics"), dict):
+                fallback_meta.update(te_meta["evaluation_metrics"])
+            for k in ("weights", "imgsz", "use_tta"):
+                if k in te_meta:
+                    fallback_meta[k] = te_meta[k]
+
+        run_id, action = update_or_append_predictor_metrics(
+            csv_path=csv_target,
+            test_npz_resolved=str(test_npz.resolve()) if test_npz is not None else None,
+            predictor_metrics=predictor_row,
+            fallback_row_meta=fallback_meta or None,
+        )
+        print(f"Metrics CSV ({action:7s}):     run #{run_id} -> {csv_target.resolve()}")
+
     return summary
 
 
@@ -1066,6 +1150,17 @@ def main() -> None:
     parser.add_argument("--ma-window", type=int, default=None, help="Sliding moving average window size (default: auto)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument("--device", type=str, default="", help="Device, e.g. '0' or 'cpu' (default: auto)")
+    parser.add_argument(
+        "--metrics-csv",
+        type=Path,
+        default=None,
+        help="Iterative CSV path to update with Loss Predictor Spearman metrics (default: performances.csv)",
+    )
+    parser.add_argument(
+        "--no-metrics-csv",
+        action="store_true",
+        help="Disable updating the iterative performances CSV",
+    )
     args = parser.parse_args()
 
     train_and_evaluate(
@@ -1081,6 +1176,8 @@ def main() -> None:
         seed=args.seed,
         ma_window=args.ma_window,
         device_str=args.device,
+        metrics_csv=args.metrics_csv,
+        disable_metrics_csv=args.no_metrics_csv,
     )
 
 

@@ -932,9 +932,21 @@ def extract_dataset_npz(
                         "bboxes": torch.from_numpy(gt_lb_xywh.reshape(n_gt, 4)).to(device),
                     }
                     _, loss_items = criterion(preds, batch)
-                    l_box = float(loss_items[0].item())
-                    l_cls = float(loss_items[1].item())
-                    l_dfl = float(loss_items[2].item())
+                    if isinstance(loss_items, dict):
+                        def _get_loss(keys: tuple[str, ...]) -> float:
+                            for k in keys:
+                                if k in loss_items:
+                                    v = loss_items[k]
+                                    return float(v.item() if hasattr(v, "item") else v)
+                            return 0.0
+
+                        l_box = _get_loss(("box", "box_loss"))
+                        l_cls = _get_loss(("cls", "cls_loss"))
+                        l_dfl = _get_loss(("dfl", "dfl_loss"))
+                    else:
+                        l_box = float(loss_items[0].item())
+                        l_cls = float(loss_items[1].item())
+                        l_dfl = float(loss_items[2].item())
                     l_tot = l_box + l_cls + l_dfl
                 else:
                     n_gt = -1

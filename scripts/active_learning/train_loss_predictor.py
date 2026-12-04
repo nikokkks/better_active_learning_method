@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 from pathlib import Path
@@ -911,8 +912,9 @@ def train_and_evaluate(
         te_std = stacked_te.std(axis=0)  # [N_test, 4]
         sorted_desc_idx = np.argsort(-te_mean[:, 0])
 
+        npz_out = out_dir / "test_predictions.npz"
         np.savez_compressed(
-            out_dir / "test_predictions.npz",
+            npz_out,
             image_ids=np.array(te["image_ids"]),
             pred_loss_total=te_mean[:, 0].astype(np.float32),
             pred_loss_total_std=te_std[:, 0].astype(np.float32),
@@ -921,11 +923,52 @@ def train_and_evaluate(
             pred_loss_dfl=te_mean[:, 3].astype(np.float32),
             sorted_desc_indices=sorted_desc_idx.astype(np.int64),
             y_loss_total_true=te["y_mat"][:, 0].astype(np.float32),
+            y_loss_box_true=te["y_mat"][:, 1].astype(np.float32),
+            y_loss_cls_true=te["y_mat"][:, 2].astype(np.float32),
+            y_loss_dfl_true=te["y_mat"][:, 3].astype(np.float32),
         )
+
+        # Also export a human-readable CSV sorted from highest to lowest predicted loss
+        csv_out = out_dir / "test_predictions.csv"
+        with csv_out.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    "rank",
+                    "image_id",
+                    "pred_loss_total",
+                    "pred_loss_total_std",
+                    "pred_loss_box",
+                    "pred_loss_cls",
+                    "pred_loss_dfl",
+                    "true_loss_total",
+                    "true_loss_box",
+                    "true_loss_cls",
+                    "true_loss_dfl",
+                ]
+            )
+            for rank, idx in enumerate(sorted_desc_idx, start=1):
+                i = int(idx)
+                writer.writerow(
+                    [
+                        rank,
+                        te["image_ids"][i],
+                        f"{float(te_mean[i, 0]):.6f}",
+                        f"{float(te_std[i, 0]):.6f}",
+                        f"{float(te_mean[i, 1]):.6f}",
+                        f"{float(te_mean[i, 2]):.6f}",
+                        f"{float(te_mean[i, 3]):.6f}",
+                        f"{float(te['y_mat'][i, 0]):.6f}" if np.isfinite(te["y_mat"][i, 0]) else "",
+                        f"{float(te['y_mat'][i, 1]):.6f}" if np.isfinite(te["y_mat"][i, 1]) else "",
+                        f"{float(te['y_mat'][i, 2]):.6f}" if np.isfinite(te["y_mat"][i, 2]) else "",
+                        f"{float(te['y_mat'][i, 3]):.6f}" if np.isfinite(te["y_mat"][i, 3]) else "",
+                    ]
+                )
 
         test_summary = {
             "num_test_images": len(te["image_ids"]),
-            "predictions_npz": str((out_dir / "test_predictions.npz").resolve()),
+            "predictions_npz": str(npz_out.resolve()),
+            "predictions_csv": str(csv_out.resolve()),
         }
         if has_test_labels:
             te_rho_total = spearmanr_score(te["y_mat"][:, 0], te_mean[:, 0])
@@ -978,13 +1021,16 @@ def train_and_evaluate(
     )
     if not math.isnan(oof_rho_yolo_val):
         print(f"OOF Spearman ρ (YOLO val):  {oof_rho_yolo_val:.4f}")
-    if test_summary and "spearman_total" in test_summary:
-        print(
-            f"Test Ensemble Spearman ρ:   total={test_summary['spearman_total']:.4f} "
-            f"(box={test_summary['spearman_box']:.4f}, "
-            f"cls={test_summary['spearman_cls']:.4f}, "
-            f"dfl={test_summary['spearman_dfl']:.4f})"
-        )
+    if test_summary:
+        print(f"Test predictions NPZ:       {test_summary['predictions_npz']}")
+        print(f"Test predictions CSV:       {test_summary['predictions_csv']}")
+        if "spearman_total" in test_summary:
+            print(
+                f"Test Ensemble Spearman ρ:   total={test_summary['spearman_total']:.4f} "
+                f"(box={test_summary['spearman_box']:.4f}, "
+                f"cls={test_summary['spearman_cls']:.4f}, "
+                f"dfl={test_summary['spearman_dfl']:.4f})"
+            )
     print(f"Plots saved in:             {out_dir.resolve()}")
     return summary
 

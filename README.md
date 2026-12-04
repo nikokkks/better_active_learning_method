@@ -201,15 +201,55 @@ python scripts/active_learning/train_loss_predictor.py \
 - `spearman_per_epoch.png` : évolution du score Spearman $\rho$ et des losses à chaque époque
 - `moving_average_sorted_oof.png` & `moving_average_sorted_yolo_val.png` : moyenne glissante de la loss réelle triée par loss prédite vs Oracle + courbe de capture Top-$K$%
 - `moving_average_sorted_test.png` : même diagnostic sur `test` (si le `.npz` de test contient les losses réelles)
-- `test_predictions.npz` : scores de loss prédits (`pred_loss_total`, `pred_loss_total_std`, `box/cls/dfl`) et `sorted_desc_indices` pour sélectionner les images les plus informatives
+- `test_predictions.npz` : scores de loss prédits (`pred_loss_total`, `pred_loss_total_std`, `box/cls/dfl`), losses réelles (`y_loss_*_true`) et `sorted_desc_indices`
+- `test_predictions.csv` : tableau trié par `pred_loss_total` décroissant (`rank`, `image_id`, losses prédites et réelles)
 - `history_and_metrics.json` : historique complet par époque et résumé des métriques
+
+---
+
+### Étape 6 — Sélectionner 100 images de `test` et les dispatcher dans `data/train` et `data/val`
+
+Sélectionne les 100 images de `data/test` les plus informatives à partir de `test_predictions.npz` (ou `test_predictions.csv`), les déplace vers `data/train` et `data/val` (par défaut **80 `train` / 20 `val`** stratifiés par loss prédite pour conserver le ratio initial 200/50), nettoie les caches `*.cache` YOLO, met à jour `data/data.yaml` et journalise le cycle dans `data/dispatch_history.json`.
+
+```bash
+# Sélection Top-100 par loss prédite -> 80 train + 20 val (stratifié par difficulté)
+python scripts/active_learning/dispatch_selected_test.py \
+  --predictions runs/loss_predictor/test_predictions.csv \
+  --data-dir data \
+  --n-select 100 \
+  --val-ratio 0.20
+
+# Sélection hybride (Top-400 par loss prédite + diversité k-Center sur embeddings P4+P5 -> 100 images)
+python scripts/active_learning/dispatch_selected_test.py \
+  --predictions runs/loss_predictor/test_predictions.npz \
+  --strategy hybrid \
+  --test-features-npz data/al_features_test.npz \
+  --data-dir data \
+  --n-select 100 \
+  --val-ratio 0.20
+
+# Aperçu sans déplacer aucun fichier (--dry-run)
+python scripts/active_learning/dispatch_selected_test.py \
+  --predictions runs/loss_predictor/test_predictions.csv \
+  --dry-run
+
+# Baseline aléatoire (100 images tirées au hasard -> 80 train + 20 val)
+python scripts/active_learning/dispatch_selected_test.py \
+  --predictions runs/loss_predictor/test_predictions.csv \
+  --strategy random --seed 42
+```
+
+**Sorties :**
+- Déplacement effectif des images & labels de `data/test` vers `data/train` (+80) et `data/val` (+20)
+- Suppression automatique des caches `data/**/*.cache` et mise à jour de `data/data.yaml`
+- `data/dispatch_history.json` : historique complet de chaque cycle d'Active Learning (IDs ajoutés, comptages avant/après, stats de loss)
 
 ---
 
 ## Exécution rapide bout-en-bout
 
 ```bash
-# 1. Dataset & split
+# 1. Dataset & split initial (200 train / 50 val / 9 713 test)
 python3 scripts/download_voc2007.py
 python3 scripts/split_dataset.py --seed 42
 
@@ -228,9 +268,14 @@ python scripts/active_learning/extract_features_and_loss.py \
   --ref-npz data/al_features_trainval.npz \
   --out data/al_features_test_eval.npz
 
-# 4. Entraînement du prédicteur de loss + courbes Spearman & Moving Average
+# 4. Entraînement du prédicteur de loss + export test_predictions.{npz,csv} + courbes Spearman & MA
 python scripts/active_learning/train_loss_predictor.py \
   --trainval-npz data/al_features_trainval.npz \
   --test-npz data/al_features_test_eval.npz \
   --epochs 120 --n-folds 5 --out-dir runs/loss_predictor
+
+# 5. Dispatch des 100 images sélectionnées de test -> 80 train + 20 val (prêt pour le cycle YOLO suivant)
+python scripts/active_learning/dispatch_selected_test.py \
+  --predictions runs/loss_predictor/test_predictions.csv \
+  --data-dir data --n-select 100 --val-ratio 0.20
 ```

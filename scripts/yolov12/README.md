@@ -28,13 +28,17 @@ better_active_learning_method/
 ├── README.md
 ├── .gitignore
 ├── scripts/
-│   ├── download_voc2007.py                         # Étape 1 : téléchargement & conversion VOC 2007 -> YOLO
-│   ├── split_dataset.py                            # Étape 2 : reset & split reproductible (200/50/reste)
-│   ├── training/
-│   │   └── train_yolo12n.py                        # Étape 3 : entraînement YOLO12n + sauvegarde best.pt
-│   └── active_learning/
-│       ├── extract_features_and_loss.py            # Étape 4 : extraction features + losses -> .npz
-│       └── train_loss_predictor.py                 # Étape 5 : prédicteur de loss DL + Spearman + graphiques MA
+│   └── yolov12/
+│       ├── download_voc2007.py                     # Étape 1 : téléchargement & conversion VOC 2007 -> YOLO
+│       ├── split_dataset.py                        # Étape 2 : reset & split reproductible (200/50/reste)
+│       ├── run_active_learning_loop.sh             # Boucle continue Active Learning (étapes 3 -> 6)
+│       ├── training/
+│       │   └── train_yolo12n.py                    # Étape 3 : entraînement YOLO12n + sauvegarde best.pt
+│       └── active_learning/
+│           ├── extract_features_and_loss.py        # Étape 4 : extraction features + losses -> .npz
+│           ├── train_loss_predictor.py             # Étape 5 : prédicteur de loss DL + Spearman + graphiques MA
+│           ├── dispatch_selected_test.py           # Étape 6 : sélection & dispatch test -> train/val
+│           └── metrics_logger.py                   # Journalisation CSV des performances & métriques
 ├── datasets/                                       # (ignoré par Git) VOC 2007 brut au format YOLO
 ├── data/                                           # (ignoré par Git) split actif + fichiers .npz
 └── runs/                                           # (ignoré par Git) poids, métriques et visualisations
@@ -68,32 +72,32 @@ Télécharge les archives `VOCtrainval_06-Nov-2007.zip` (5 011 images) et `VOCte
 
 ```bash
 # Téléchargement par défaut dans datasets/voc2007/
-python3 scripts/download_voc2007.py
+python3 scripts/yolov12/download_voc2007.py
 
 # Options disponibles
-python3 scripts/download_voc2007.py --out datasets/voc2007 --keep-raw
+python3 scripts/yolov12/download_voc2007.py --out datasets/voc2007 --keep-raw
 ```
 
-**Sorties :** `datasets/voc2007/{images,labels}/{train,val,test}`, `datasets/voc2007/voc2007.yaml`, `datasets/voc2007/voc2007_trainval.yaml`.
+**Sorties :** `datasets/voc2007/{images,labels}/{train,val,test}`, `../../datasets/voc2007/voc2007.yaml`, `datasets/voc2007/voc2007_trainval.yaml`.
 
 ---
 
-### Étape 2 — Générer un split aléatoire reproductible (`data/train`, `data/val`, `data/test`)
+### Étape 2 — Générer un split aléatoire reproductible (`../../data/train`, `data/val`, `data/test`)
 
-Supprime intégralement les anciennes données copiées dans `data/{train,val,test}` (ainsi que les caches `*.cache` YOLO), puis copie un nouveau tirage reproductible à partir de `datasets/voc2007` (**200** `train`, **50** `val`, **9 713** `test` par défaut).
+Supprime intégralement les anciennes données copiées dans `data/{train,val,test}` (ainsi que les caches `*.cache` YOLO), puis copie un nouveau tirage reproductible à partir de `../../datasets/voc2007` (**200** `train`, **50** `val`, **9 713** `test` par défaut).
 
 ```bash
 # Split par défaut (200 train, 50 val, 9 713 test, graine 42)
-python3 scripts/split_dataset.py --seed 42
+python3 scripts/yolov12/split_dataset.py --seed 42
 
 # Changer la graine (nettoie automatiquement l'ancien split avant de recopier)
-python3 scripts/split_dataset.py --seed 123
+python3 scripts/yolov12/split_dataset.py --seed 123
 
 # Personnaliser les tailles de split
-python3 scripts/split_dataset.py --seed 42 --n-train 200 --n-val 50 --source datasets/voc2007 --dest data
+python3 scripts/yolov12/split_dataset.py --seed 42 --n-train 200 --n-val 50 --source datasets/voc2007 --dest data
 ```
 
-**Sorties :** `data/{train,val,test}/{images,labels}`, `data/data.yaml`, `data/split_info.json`.
+**Sorties :** `data/{train,val,test}/{images,labels}`, `../../data/data.yaml`, `data/split_info.json`.
 
 ---
 
@@ -103,10 +107,10 @@ Entraîne `yolo12n.pt` sur `data/train` et `data/val` via `data/data.yaml` et sa
 
 ```bash
 # Entraînement standard (100 époques, imgsz=640, batch=16, patience=25)
-python scripts/training/train_yolo12n.py
+python scripts/yolov12/training/train_yolo12n.py
 
 # Entraînement personnalisé avec copie du meilleur modèle vers un chemin fixe
-python scripts/training/train_yolo12n.py \
+python scripts/yolov12/training/train_yolo12n.py \
   --data data/data.yaml \
   --model yolo12n.pt \
   --epochs 100 \
@@ -121,9 +125,9 @@ python scripts/training/train_yolo12n.py \
 ```
 
 **Sorties :**
-- `runs/training/yolo12n/weights/best.pt` (meilleure époque selon `mAP50-95`)
-- `runs/training/yolo12n/results.csv`
-- `runs/training/yolo12n/best_epoch_summary.json`
+- `../../runs/training/yolo12n/weights/best.pt` (meilleure époque selon `mAP50-95`)
+- `../../runs/training/yolo12n/results.csv`
+- `../../runs/training/yolo12n/best_epoch_summary.json`
 
 ---
 
@@ -133,7 +137,7 @@ Extrait **110 features tabulaires label-free** (7 familles : Neck `P3/P4/P5`, in
 
 ```bash
 # 4a. Extraire train + val AVEC les losses réelles (pour entraîner le prédicteur de loss)
-python scripts/active_learning/extract_features_and_loss.py \
+python scripts/yolov12/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
   --splits train val \
@@ -142,7 +146,7 @@ python scripts/active_learning/extract_features_and_loss.py \
   --out data/al_features_trainval.npz
 
 # 4b. Extraire le pool test SANS labels (mode Active Learning réel)
-python scripts/active_learning/extract_features_and_loss.py \
+python scripts/yolov12/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
   --splits test \
@@ -153,7 +157,7 @@ python scripts/active_learning/extract_features_and_loss.py \
   --out data/al_features_test.npz
 
 # 4c. Mode benchmark : extraire test AVEC losses réelles + évaluation complète (mAP50-95, mAP50, mAP75, P/R/F1, Spearman) loguée itérativement dans performances.csv
-python scripts/active_learning/extract_features_and_loss.py \
+python scripts/yolov12/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
   --splits test \
@@ -165,7 +169,7 @@ python scripts/active_learning/extract_features_and_loss.py \
 
 > **Options de vitesse :** ajustez `--batch-size` (défaut `32`) et `--workers` (défaut `4`) selon la VRAM/CPU disponibles ; ajoutez `--no-tta` pour désactiver la passe H-Flip (inférence 2× plus rapide).
 >
-> **Suivi itératif des performances (`performances.csv`) :** lors de l'extraction sur `test` avec labels (ou sur tout split labellisé si `--metrics-csv <chemin>` est précisé), le script calcule en une seule passe l'ensemble des métriques de détection Ultralytics (`mAP50_95`, `mAP50`, `mAP75`, `precision`, `recall`, `f1`, `fitness`, AP par classe, P/R/F1 par image à `conf >= 0.25`), les statistiques de loss (`total/box/cls/dfl`) et les corrélations **Spearman $\rho$**, puis ajoute une nouvelle ligne (`run_id` incrémenté automatiquement) dans `performances.csv` ainsi que le détail par classe dans `performances_per_class.csv`. Lorsque `train_loss_predictor.py` tourne ensuite sur le même `--test-npz`, il complète automatiquement la ligne correspondante dans `performances.csv` avec les scores `predictor_*` (Spearman $\rho$ OOF & Test, Pearson $r$, Kendall $\tau$, lift Top-10%, efficacité vs Oracle). Utilisez `--no-metrics-csv` pour désactiver l'écriture CSV.
+> **Suivi itératif des performances (`performances.csv`) :** lors de l'extraction sur `test` avec labels (ou sur tout split labellisé si `--metrics-csv <chemin>` est précisé), le script calcule en une seule passe l'ensemble des métriques de détection Ultralytics (`mAP50_95`, `mAP50`, `mAP75`, `precision`, `recall`, `f1`, `fitness`, AP par classe, P/R/F1 par image à `conf >= 0.25`), les statistiques de loss (`total/box/cls/dfl`) et les corrélations **Spearman $\rho$**, puis ajoute une nouvelle ligne (`run_id` incrémenté automatiquement) dans `performances.csv` ainsi que le détail par classe dans `scripts/yolov12/performances_per_class.csv`. Lorsque `train_loss_predictor.py` tourne ensuite sur le même `--test-npz`, il complète automatiquement la ligne correspondante dans `scripts/yolov12/performances.csv` avec les scores `predictor_*` (Spearman $\rho$ OOF & Test, Pearson $r$, Kendall $\tau$, lift Top-10%, efficacité vs Oracle). Utilisez `--no-metrics-csv` pour désactiver l'écriture CSV.
 
 **Contenu du `.npz` :** `X_tabular`, `feature_names`, `emb_p3`, `emb_p4`, `emb_p5`, `class_max_conf`, `y_loss_total`, `y_loss_box`, `y_loss_cls`, `y_loss_dfl`, `num_gt_boxes`, `image_ids`, `splits`, `metadata_json` (incluant `evaluation_metrics` et `per_class_metrics`).
 
@@ -177,7 +181,7 @@ Entraîne `YOLOLossPredictorNet` en validation croisée stratifiée (`K=5` folds
 
 ```bash
 # Entraînement 5-fold sur train+val + prédictions d'ensemble sur test
-python scripts/active_learning/train_loss_predictor.py \
+python scripts/yolov12/active_learning/train_loss_predictor.py \
   --trainval-npz data/al_features_trainval.npz \
   --test-npz data/al_features_test.npz \
   --epochs 120 \
@@ -188,7 +192,7 @@ python scripts/active_learning/train_loss_predictor.py \
   --out-dir runs/loss_predictor
 
 # Mode benchmark avec évaluation complète + Moving Average sur le test labellisé
-python scripts/active_learning/train_loss_predictor.py \
+python scripts/yolov12/active_learning/train_loss_predictor.py \
   --trainval-npz data/al_features_trainval.npz \
   --test-npz data/al_features_test_eval.npz \
   --epochs 120 \
@@ -197,14 +201,14 @@ python scripts/active_learning/train_loss_predictor.py \
   --out-dir runs/loss_predictor_benchmark
 
 # Mode simple 1-fold (train -> val) sans K-fold
-python scripts/active_learning/train_loss_predictor.py \
+python scripts/yolov12/active_learning/train_loss_predictor.py \
   --trainval-npz data/al_features_trainval.npz \
   --n-folds 1 \
   --epochs 120 \
   --out-dir runs/loss_predictor_1fold
 ```
 
-**Sorties dans `runs/loss_predictor/` :**
+**Sorties dans `../../runs/loss_predictor` :**
 - `fold_{1..K}_best.pt` : meilleurs checkpoints par fold (sélectionnés selon Spearman $\rho$ sur validation)
 - `spearman_per_epoch.png` : évolution du score Spearman $\rho$ et des losses à chaque époque
 - `moving_average_sorted_oof.png` & `moving_average_sorted_yolo_val.png` : moyenne glissante de la loss réelle triée par loss prédite vs Oracle + courbe de capture Top-$K$%
@@ -215,20 +219,20 @@ python scripts/active_learning/train_loss_predictor.py \
 
 ---
 
-### Étape 6 — Sélectionner 100 images de `test` et les dispatcher dans `data/train` et `data/val`
+### Étape 6 — Sélectionner 100 images de `test` et les dispatcher dans `../../data/train` et `data/val`
 
-Sélectionne les 100 images de `data/test` les plus informatives à partir de `test_predictions.npz` (ou `test_predictions.csv`), les déplace vers `data/train` et `data/val` (par défaut **80 `train` / 20 `val`** stratifiés par loss prédite pour conserver le ratio initial 200/50), nettoie les caches `*.cache` YOLO, met à jour `data/data.yaml` et journalise le cycle dans `data/dispatch_history.json`.
+Sélectionne les 100 images de `../../data/test` les plus informatives à partir de `test_predictions.npz` (ou `test_predictions.csv`), les déplace vers `data/train` et `data/val` (par défaut **80 `train` / 20 `val`** stratifiés par loss prédite pour conserver le ratio initial 200/50), nettoie les caches `*.cache` YOLO, met à jour `data/data.yaml` et journalise le cycle dans `data/dispatch_history.json`.
 
 ```bash
 # Sélection Top-100 par loss prédite -> 80 train + 20 val (stratifié par difficulté)
-python scripts/active_learning/dispatch_selected_test.py \
+python scripts/yolov12/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.csv \
   --data-dir data \
   --n-select 100 \
   --val-ratio 0.20
 
 # Sélection hybride (Top-400 par loss prédite + diversité k-Center sur embeddings P4+P5 -> 100 images)
-python scripts/active_learning/dispatch_selected_test.py \
+python scripts/yolov12/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.npz \
   --strategy hybrid \
   --test-features-npz data/al_features_test.npz \
@@ -237,20 +241,20 @@ python scripts/active_learning/dispatch_selected_test.py \
   --val-ratio 0.20
 
 # Aperçu sans déplacer aucun fichier (--dry-run)
-python scripts/active_learning/dispatch_selected_test.py \
+python scripts/yolov12/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.csv \
   --dry-run
 
 # Baseline aléatoire (100 images tirées au hasard -> 80 train + 20 val)
-python scripts/active_learning/dispatch_selected_test.py \
+python scripts/yolov12/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.csv \
   --strategy random --seed 42
 ```
 
 **Sorties :**
-- Déplacement effectif des images & labels de `data/test` vers `data/train` (+80) et `data/val` (+20)
-- Suppression automatique des caches `data/**/*.cache` et mise à jour de `data/data.yaml`
-- `data/dispatch_history.json` : historique complet de chaque cycle d'Active Learning (IDs ajoutés, comptages avant/après, stats de loss)
+- Déplacement effectif des images & labels de `../../data/test` vers `data/train` (+80) et `data/val` (+20)
+- Suppression automatique des caches `data/**/*.cache` et mise à jour de `../../data/data.yaml`
+- `../../data/dispatch_history.json` : historique complet de chaque cycle d'Active Learning (IDs ajoutés, comptages avant/après, stats de loss)
 
 ---
 
@@ -258,20 +262,20 @@ python scripts/active_learning/dispatch_selected_test.py \
 
 ```bash
 # 1. Dataset & split initial (200 train / 50 val / 9 713 test)
-python3 scripts/download_voc2007.py
-python3 scripts/split_dataset.py --seed 42
+python3 scripts/yolov12/download_voc2007.py
+python3 scripts/yolov12/split_dataset.py --seed 42
 
 # 2. Entraînement YOLO12n
-python scripts/training/train_yolo12n.py --epochs 100 --batch 16 --exist-ok
+python scripts/yolov12/training/train_yolo12n.py --epochs 100 --batch 16 --exist-ok
 
 # 3. Extraction des features & losses (.npz) en batch
-python scripts/active_learning/extract_features_and_loss.py \
+python scripts/yolov12/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --splits train val \
   --batch-size 32 --workers 4 \
   --out data/al_features_trainval.npz
 
-python scripts/active_learning/extract_features_and_loss.py \
+python scripts/yolov12/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --splits test \
   --batch-size 32 --workers 4 \
@@ -279,16 +283,16 @@ python scripts/active_learning/extract_features_and_loss.py \
   --out data/al_features_test_eval.npz
 
 # 4. Entraînement du prédicteur de loss + export test_predictions.{npz,csv} + courbes Spearman & MA
-python scripts/active_learning/train_loss_predictor.py \
+python scripts/yolov12/active_learning/train_loss_predictor.py \
   --trainval-npz data/al_features_trainval.npz \
   --test-npz data/al_features_test_eval.npz \
   --epochs 120 --n-folds 5 --out-dir runs/loss_predictor
 
 # 5. Dispatch des 100 images sélectionnées de test -> 80 train + 20 val (prêt pour le cycle YOLO suivant)
-python scripts/active_learning/dispatch_selected_test.py \
+python scripts/yolov12/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.csv \
   --data-dir data --n-select 100 --val-ratio 0.20
 
 # Ou lancer toute la boucle (étapes 2 -> 5) en continu :
-./scripts/run_active_learning_loop.sh --extract-batch 32 --extract-workers 4
+./scripts/yolov12/run_active_learning_loop.sh --extract-batch 32 --extract-workers 4
 ```

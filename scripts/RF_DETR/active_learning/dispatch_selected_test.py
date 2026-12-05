@@ -9,18 +9,18 @@ and appends the round record to `data/dispatch_history.json`.
 
 Usage:
     # Default: select top-100 highest predicted loss images -> 80 train + 20 val
-    python scripts/active_learning/dispatch_selected_test.py \
-        --predictions runs/loss_predictor/test_predictions.csv \
+    python scripts/RF_DETR/active_learning/dispatch_selected_test.py \
+        --predictions runs/rf_detr/loss_predictor/test_predictions.csv \
         --data-dir data --n-select 100 --val-ratio 0.20
 
     # Hybrid (Top-400 predicted loss + k-Center diversity on P4+P5 embeddings -> 100 images)
-    python scripts/active_learning/dispatch_selected_test.py \
-        --predictions runs/loss_predictor/test_predictions.npz \
-        --strategy hybrid --test-features-npz data/al_features_test.npz \
+    python scripts/RF_DETR/active_learning/dispatch_selected_test.py \
+        --predictions runs/rf_detr/loss_predictor/test_predictions.npz \
+        --strategy hybrid --test-features-npz data/al_features_rf_detr_test.npz \
         --n-select 100 --val-ratio 0.20
 
     # Dry-run preview without moving files
-    python scripts/active_learning/dispatch_selected_test.py --dry-run
+    python scripts/RF_DETR/active_learning/dispatch_selected_test.py --dry-run
 """
 
 from __future__ import annotations
@@ -430,8 +430,8 @@ def main() -> None:
     parser.add_argument(
         "--predictions",
         type=Path,
-        default=Path("runs/loss_predictor/test_predictions.npz"),
-        help="Path to test_predictions.npz or test_predictions.csv (default: runs/loss_predictor/test_predictions.npz)",
+        default=Path("runs/rf_detr/loss_predictor/test_predictions.npz"),
+        help="Path to test_predictions.npz or test_predictions.csv (default: runs/rf_detr/loss_predictor/test_predictions.npz)",
     )
     parser.add_argument(
         "--data-dir",

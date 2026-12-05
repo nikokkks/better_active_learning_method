@@ -6,8 +6,8 @@ Ultralytics evaluates the validation set after each epoch and automatically save
 fitness metric (`mAP50-95`, i.e. `metrics/mAP50-95(B)`).
 
 Usage:
-    python scripts/training/train_yolo12n.py
-    python scripts/training/train_yolo12n.py --epochs 100 --batch 16 --imgsz 640 --seed 42
+    python scripts/yolov12/training/train_yolo12n.py
+    python scripts/yolov12/training/train_yolo12n.py --epochs 100 --batch 16 --imgsz 640 --seed 42
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ def train_yolo12n(
     if not data_yaml.is_file():
         raise FileNotFoundError(
             f"Dataset YAML not found: {data_yaml}. "
-            "Run `python3 scripts/split_dataset.py` first to generate data/."
+            "Run `python3 scripts/yolov12/split_dataset.py` first to generate data/."
         )
 
     try:

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Deep Learning Loss Predictor for YOLO Active Learning (trained on train+val .npz).
+"""Deep Learning Loss Predictor for RF-DETR Active Learning (trained on train+val .npz).
 
-Architecture: `YOLOLossPredictorNet`
-  - Branch 1 (Multi-Scale Neck P3/P4/P5): Scale-specific projections + attention fusion
-  - Branch 2 (Tabular SOTA features): Feature-gated residual MLP (BCE, DFL, TTA, NMS, novelty, image)
+Architecture: `YOLOLossPredictorNet` (multi-scale DINOv2/Projector + Tabular + Class Profile)
+  - Branch 1 (Multi-Scale DINOv2 + Projector Neck P3/P4/P5): Scale-specific projections + attention fusion
+  - Branch 2 (Tabular SOTA features): Feature-gated residual MLP (IA-BCE, inter-layer loc, TTA, queries, novelty, image)
   - Branch 3 (Class profile): Per-class confidence encoder (differentiable difficulty calibration)
-  - Multi-Task Head: Jointly predicts (total, box, cls, dfl) difficulty scores
+  - Multi-Task Head: Jointly predicts (total, box_l1, cls_ce, giou) difficulty scores
 
 Training Objective: `IntraSplitMultiTaskRankingLoss`
-  - Pairwise RankNet loss computed strictly within identical YOLO splits (train-vs-train,
+  - Pairwise RankNet loss computed strictly within identical dataset splits (train-vs-train,
     val-vs-val) to eliminate the train/val memorization offset while maximizing rank correlation.
   - Auxiliary intra-split standardized Huber loss on log1p(loss) to keep output scales well-behaved.
 
-Outputs (in --out-dir, default: runs/loss_predictor):
+Outputs (in --out-dir, default: runs/rf_detr/loss_predictor):
   - Best checkpoints per fold (`fold_k_best.pt`) selected by validation Spearman rho
   - Epoch-by-epoch Spearman rho logs & plot (`spearman_per_epoch.png`)
   - Moving-average plot of true loss sorted by predicted loss vs true loss (`moving_average_sorted_oof.png`
@@ -20,10 +20,10 @@ Outputs (in --out-dir, default: runs/loss_predictor):
   - Ensemble predictions on test pool (`test_predictions.npz`) when `--test-npz` is provided
 
 Usage:
-    python scripts/active_learning/train_loss_predictor.py \
-        --trainval-npz data/al_features_trainval.npz \
-        --test-npz data/al_features_test.npz \
-        --epochs 120 --n-folds 5 --out-dir runs/loss_predictor
+    python scripts/RF_DETR/active_learning/train_loss_predictor.py \
+        --trainval-npz data/al_features_rf_detr_trainval.npz \
+        --test-npz data/al_features_rf_detr_test.npz \
+        --epochs 120 --n-folds 5 --out-dir runs/rf_detr/loss_predictor
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from scripts.active_learning.metrics_logger import (
+    from scripts.RF_DETR.active_learning.metrics_logger import (
         DEFAULT_METRICS_CSV,
         kendalltau_b_numpy,
         pearsonr_numpy,
@@ -1121,13 +1121,13 @@ def train_and_evaluate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train Deep Learning YOLO Loss Predictor on train+val .npz with Spearman logging & moving-average plots."
+        description="Train Deep Learning RF-DETR Loss Predictor on train+val .npz with Spearman logging & moving-average plots."
     )
     parser.add_argument(
         "--trainval-npz",
         type=Path,
-        default=Path("data/al_features_trainval.npz"),
-        help="Input .npz with train+val features and losses (default: data/al_features_trainval.npz)",
+        default=Path("data/al_features_rf_detr_trainval.npz"),
+        help="Input .npz with train+val features and losses (default: data/al_features_rf_detr_trainval.npz)",
     )
     parser.add_argument(
         "--test-npz",
@@ -1138,8 +1138,8 @@ def main() -> None:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("runs/loss_predictor"),
-        help="Directory for checkpoints, metrics JSON, predictions, and plots (default: runs/loss_predictor)",
+        default=Path("runs/rf_detr/loss_predictor"),
+        help="Directory for checkpoints, metrics JSON, predictions, and plots (default: runs/rf_detr/loss_predictor)",
     )
     parser.add_argument("--epochs", type=int, default=120, help="Training epochs per fold (default: 120)")
     parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size (default: 64)")
@@ -1154,7 +1154,7 @@ def main() -> None:
         "--metrics-csv",
         type=Path,
         default=None,
-        help="Iterative CSV path to update with Loss Predictor Spearman metrics (default: performances.csv)",
+        help="Iterative CSV path to update with Loss Predictor Spearman metrics (default: performances_rf_detr.csv)",
     )
     parser.add_argument(
         "--no-metrics-csv",

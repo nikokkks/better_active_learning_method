@@ -7,14 +7,14 @@
 #   5. Dispatch top-N selected test images into data/train & data/val, then repeat continuously
 #
 # Usage:
-#   ./scripts/run_active_learning_loop.sh
-#   ./scripts/run_active_learning_loop.sh --max-cycles 10
-#   ./scripts/run_active_learning_loop.sh --n-select 100 --val-ratio 0.20 --strategy topk
+#   ./scripts/yolov12/run_active_learning_loop.sh
+#   ./scripts/yolov12/run_active_learning_loop.sh --max-cycles 10
+#   ./scripts/yolov12/run_active_learning_loop.sh --n-select 100 --val-ratio 0.20 --strategy topk
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 # Auto-detect Python interpreter (.venv preferred)
@@ -29,17 +29,17 @@ else
 fi
 
 # Default parameters (matching the exact pipeline configuration)
-MAX_CYCLES=0          # 0 = run continuously until test pool < N_SELECT
+MAX_CYCLES=25          # 0 = run continuously until test pool < N_SELECT
 N_SELECT=100
 VAL_RATIO="0.20"
 STRATEGY="topk"
 SEED=42
-YOLO_EPOCHS=300
+YOLO_EPOCHS=400
 YOLO_BATCH=64
-YOLO_PATIENCE=75
+YOLO_PATIENCE=25
 YOLO_IMGSZ=640
-LP_EPOCHS=120
-LP_BATCH=64
+LP_EPOCHS=500
+LP_BATCH=128
 LP_LR="5e-6"
 LP_FOLDS=10
 EXTRACT_BATCH=32
@@ -133,7 +133,7 @@ while true; do
 
   echo ""
   echo "[$(timestamp)] [Cycle #${cycle} - Étape 1/5] Entraînement YOLO12n..."
-  "${PYTHON}" scripts/training/train_yolo12n.py \
+  "${PYTHON}" scripts/yolov12/training/train_yolo12n.py \
     --data data/data.yaml \
     --model yolo12n.pt \
     --epochs "${YOLO_EPOCHS}" \
@@ -148,7 +148,7 @@ while true; do
 
   echo ""
   echo "[$(timestamp)] [Cycle #${cycle} - Étape 2/5] Extraction features & losses (train + val)..."
-  "${PYTHON}" scripts/active_learning/extract_features_and_loss.py \
+  "${PYTHON}" scripts/yolov12/active_learning/extract_features_and_loss.py \
     --weights runs/training/yolo12n/weights/best.pt \
     --data-dir data \
     --splits train val \
@@ -158,7 +158,7 @@ while true; do
 
   echo ""
   echo "[$(timestamp)] [Cycle #${cycle} - Étape 3/5] Extraction features, losses & métriques complètes (test)..."
-  "${PYTHON}" scripts/active_learning/extract_features_and_loss.py \
+  "${PYTHON}" scripts/yolov12/active_learning/extract_features_and_loss.py \
     --weights runs/training/yolo12n/weights/best.pt \
     --data-dir data \
     --splits test \
@@ -170,7 +170,7 @@ while true; do
 
   echo ""
   echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss (${LP_FOLDS}-fold)..."
-  "${PYTHON}" scripts/active_learning/train_loss_predictor.py \
+  "${PYTHON}" scripts/yolov12/active_learning/train_loss_predictor.py \
     --trainval-npz data/al_features_trainval.npz \
     --test-npz data/al_features_test_eval.npz \
     --epochs "${LP_EPOCHS}" \
@@ -201,7 +201,7 @@ while true; do
   if [[ "${STRATEGY}" == "hybrid" ]]; then
     dispatch_args+=(--test-features-npz data/al_features_test_eval.npz)
   fi
-  "${PYTHON}" scripts/active_learning/dispatch_selected_test.py "${dispatch_args[@]}"
+  "${PYTHON}" scripts/yolov12/active_learning/dispatch_selected_test.py "${dispatch_args[@]}"
 
   echo "[$(timestamp)] === Fin du CYCLE #${cycle} ==="
 done

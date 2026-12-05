@@ -16,14 +16,14 @@ Feature families extracted per image:
 
 Usage:
     # Extract train + val features & ground-truth losses for training the loss predictor
-    python scripts/active_learning/extract_features_and_loss.py \
+    python scripts/yolov12/active_learning/extract_features_and_loss.py \
         --weights runs/training/yolo12n/weights/best.pt \
         --data-dir data \
         --splits train val \
         --out data/al_features_trainval.npz
 
     # Extract unlabeled pool (test) features using train embeddings as novelty reference
-    python scripts/active_learning/extract_features_and_loss.py \
+    python scripts/yolov12/active_learning/extract_features_and_loss.py \
         --weights runs/training/yolo12n/weights/best.pt \
         --data-dir data \
         --splits test \
@@ -46,7 +46,7 @@ from typing import Any
 import numpy as np
 
 try:
-    from scripts.active_learning.metrics_logger import (
+    from scripts.yolov12.active_learning.metrics_logger import (
         DEFAULT_METRICS_CSV,
         append_per_class_rows,
         append_performance_row,

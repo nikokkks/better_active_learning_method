@@ -35,6 +35,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from datetime import datetime, timezone
@@ -729,60 +730,104 @@ def load_yolo_labels(lbl_path: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.array(cls_list, dtype=np.float32), np.array(box_list, dtype=np.float32)
 
 
-def unpack_head_outputs(
+def slice_preds_for_item(obj: Any, idx: int) -> Any:
+    """Recursively slice batch dimension 0 to [idx : idx + 1] for exact per-image loss."""
+    if isinstance(obj, dict):
+        return {k: slice_preds_for_item(v, idx) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(slice_preds_for_item(v, idx) for v in obj)
+    if isinstance(obj, list):
+        return [slice_preds_for_item(v, idx) for v in obj]
+    if hasattr(obj, "shape") and len(obj.shape) >= 1:
+        return obj[idx : idx + 1]
+    return obj
+
+
+def unpack_head_outputs_batch(
     preds: Any,
     detect_head: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
-    """Unpack Ultralytics eval() output into numpy arrays across Ultralytics 8.3 & 8.4+."""
+    """Unpack batched Ultralytics eval() output into NumPy arrays across Ultralytics 8.3 & 8.4+.
+
+    Returns:
+      boxes_xyxy:    [B, A, 4]
+      probs:         [B, A, nc]
+      logits:        [B, A, nc]
+      dfl_logits:    [B, A, 4, reg_max] or None
+      anchor_levels: [A]
+    """
     import torch
 
     decoded, raw = preds if isinstance(preds, tuple) else (preds, None)
     reg_max = int(getattr(detect_head, "reg_max", 16))
     nc = int(getattr(detect_head, "nc", decoded.shape[1] - 4))
 
-    # Decoded boxes: [1, 4 + nc, A] -> xywh -> xyxy [A, 4]
-    dec = decoded[0].detach().float().cpu().numpy()  # [4 + nc, A]
-    xc, yc, bw, bh = dec[0], dec[1], dec[2], dec[3]
+    # Decoded boxes: [B, 4 + nc, A] -> xywh -> xyxy [B, A, 4]
+    dec = decoded.detach().float().cpu().numpy()  # [B, 4 + nc, A]
+    xc, yc, bw, bh = dec[:, 0], dec[:, 1], dec[:, 2], dec[:, 3]
     boxes_xyxy = np.stack(
-        [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0], axis=1
+        [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0], axis=2
     ).astype(np.float32)
-    probs = dec[4 : 4 + nc].T.astype(np.float32)  # [A, nc]
+    probs = np.transpose(dec[:, 4 : 4 + nc], (0, 2, 1)).astype(np.float32)  # [B, A, nc]
 
     dfl_logits: np.ndarray | None = None
     logits: np.ndarray
-    anchor_levels: np.ndarray
 
     if isinstance(raw, dict):
         if "one2many" in raw and isinstance(raw["one2many"], dict):
             raw = raw["one2many"]
         feats = raw["feats"]
-        raw_boxes = raw["boxes"][0].detach().float().cpu().numpy()  # [4*reg_max, A]
-        raw_scores = raw["scores"][0].detach().float().cpu().numpy()  # [nc, A]
-        logits = raw_scores.T.astype(np.float32)
+        raw_boxes = raw["boxes"].detach().float().cpu().numpy()  # [B, 4*reg_max, A]
+        raw_scores = raw["scores"].detach().float().cpu().numpy()  # [B, nc, A]
+        logits = np.transpose(raw_scores, (0, 2, 1)).astype(np.float32)
         if reg_max > 1:
-            dfl_logits = raw_boxes.T.reshape(-1, 4, reg_max).astype(np.float32)
+            bsz = raw_boxes.shape[0]
+            dfl_logits = (
+                np.transpose(raw_boxes, (0, 2, 1))
+                .reshape(bsz, -1, 4, reg_max)
+                .astype(np.float32)
+            )
         level_sizes = [int(f.shape[2] * f.shape[3]) for f in feats]
     elif isinstance(raw, (list, tuple)) and len(raw) > 0:
         feats = raw
         no = int(getattr(detect_head, "no", 4 * reg_max + nc))
-        cat = torch.cat([xi.view(xi.shape[0], no, -1) for xi in feats], dim=2)[0]
-        cat_np = cat.detach().float().cpu().numpy()  # [4*reg_max + nc, A]
-        raw_boxes = cat_np[: 4 * reg_max]
-        raw_scores = cat_np[4 * reg_max : 4 * reg_max + nc]
-        logits = raw_scores.T.astype(np.float32)
+        cat = torch.cat([xi.view(xi.shape[0], no, -1) for xi in feats], dim=2)
+        cat_np = cat.detach().float().cpu().numpy()  # [B, 4*reg_max + nc, A]
+        raw_boxes = cat_np[:, : 4 * reg_max]
+        raw_scores = cat_np[:, 4 * reg_max : 4 * reg_max + nc]
+        logits = np.transpose(raw_scores, (0, 2, 1)).astype(np.float32)
         if reg_max > 1:
-            dfl_logits = raw_boxes.T.reshape(-1, 4, reg_max).astype(np.float32)
+            bsz = raw_boxes.shape[0]
+            dfl_logits = (
+                np.transpose(raw_boxes, (0, 2, 1))
+                .reshape(bsz, -1, 4, reg_max)
+                .astype(np.float32)
+            )
         level_sizes = [int(f.shape[2] * f.shape[3]) for f in feats]
     else:
-        # Fallback if raw predictions are unavailable
         p_clip = np.clip(probs, EPS, 1.0 - EPS)
         logits = np.log(p_clip / (1.0 - p_clip)).astype(np.float32)
-        level_sizes = [len(boxes_xyxy)]
+        level_sizes = [boxes_xyxy.shape[1]]
 
     anchor_levels = np.concatenate(
         [np.full(sz, lvl, dtype=np.int32) for lvl, sz in enumerate(level_sizes)]
     )
     return boxes_xyxy, probs, logits, dfl_logits, anchor_levels
+
+
+def unpack_head_outputs(
+    preds: Any,
+    detect_head: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
+    """Unpack single-image Ultralytics eval() output into numpy arrays across Ultralytics 8.3 & 8.4+."""
+    boxes_b, probs_b, logits_b, dfl_b, anchor_levels = unpack_head_outputs_batch(preds, detect_head)
+    return (
+        boxes_b[0],
+        probs_b[0],
+        logits_b[0],
+        dfl_b[0] if dfl_b is not None else None,
+        anchor_levels,
+    )
 
 
 def ensure_loss_hyp(raw_model: Any) -> None:
@@ -810,6 +855,8 @@ def extract_dataset_npz(
     splits: list[str],
     out_npz: Path,
     imgsz: int = 640,
+    batch_size: int = 32,
+    workers: int = 4,
     device_str: str = "",
     use_tta: bool = True,
     with_labels: bool = True,
@@ -818,6 +865,14 @@ def extract_dataset_npz(
     disable_metrics_csv: bool = False,
 ) -> Path:
     import torch
+
+    # Importing torchvision registers it in sys.modules so Ultralytics uses fast CUDA
+    # torchvision.ops.nms instead of falling back to pure-Python TorchNMS (~100x faster).
+    try:
+        import torchvision  # noqa: F401
+    except ImportError:
+        pass
+
     from ultralytics import YOLO
     from ultralytics.engine.validator import _match_iou
     from ultralytics.utils.loss import v8DetectionLoss
@@ -826,6 +881,8 @@ def extract_dataset_npz(
 
     if not weights.is_file():
         raise FileNotFoundError(f"Trained YOLO weights not found: {weights}")
+    if batch_size < 1:
+        raise ValueError(f"--batch-size must be >= 1, got {batch_size}")
 
     device = torch.device(
         device_str if device_str else ("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -877,8 +934,27 @@ def extract_dataset_npz(
 
     print(
         f"[extract] Model={weights.name} | device={device} | imgsz={imgsz} | "
-        f"TTA={use_tta} | labels={with_labels} | samples={len(samples)} ({splits})"
+        f"batch={batch_size} | workers={workers} | TTA={use_tta} | "
+        f"labels={with_labels} | samples={len(samples)} ({splits})"
     )
+
+    def _preprocess_sample(
+        item: tuple[str, str, Path, Path],
+    ) -> tuple[str, str, Path, np.ndarray, tuple[int, int], float, int, int, dict[str, float], np.ndarray, np.ndarray]:
+        split, img_id, img_path, lbl_path = item
+        img_rgb = load_rgb_image(img_path)
+        orig_hw = (img_rgb.shape[0], img_rgb.shape[1])
+        img_lb, scale, pad_left, pad_top = letterbox_numpy(img_rgb, imgsz=imgsz)
+        img_feats = compute_image_complexity(img_rgb)
+        if with_labels:
+            gt_cls_np, gt_xywh_np = load_yolo_labels(lbl_path)
+            gt_lb_xywh = transform_gt_to_letterbox(
+                gt_xywh_np, orig_hw, scale, pad_left, pad_top, imgsz
+            )
+        else:
+            gt_cls_np = np.zeros((0,), dtype=np.float32)
+            gt_lb_xywh = np.zeros((0, 4), dtype=np.float32)
+        return split, img_id, img_path, img_lb, orig_hw, scale, pad_left, pad_top, img_feats, gt_cls_np, gt_lb_xywh
 
     tabular_rows: list[dict[str, float]] = []
     emb_p3_list: list[np.ndarray] = []
@@ -899,195 +975,237 @@ def extract_dataset_npz(
     image_ids: list[str] = []
     split_names: list[str] = []
 
+    use_pool = workers > 1 and batch_size > 1
+    executor = ThreadPoolExecutor(max_workers=workers) if use_pool else None
+    processed = 0
+    log_interval = max(50, batch_size * 4)
+    next_log_at = log_interval
+
     try:
         with torch.no_grad():
-            for idx, (split, img_id, img_path, lbl_path) in enumerate(samples, start=1):
-                img_rgb = load_rgb_image(img_path)
-                orig_hw = (img_rgb.shape[0], img_rgb.shape[1])
-                img_lb, scale, pad_left, pad_top = letterbox_numpy(img_rgb, imgsz=imgsz)
+            for start in range(0, len(samples), batch_size):
+                batch_samples = samples[start : start + batch_size]
+                if executor is not None:
+                    prepped = list(executor.map(_preprocess_sample, batch_samples))
+                else:
+                    prepped = [_preprocess_sample(item) for item in batch_samples]
 
-                tensor_img = (
-                    torch.from_numpy(img_lb)
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
+                cur_bs = len(prepped)
+                imgs_np = np.stack([p[3] for p in prepped], axis=0)  # [B, H, W, 3]
+                tensor_batch = (
+                    torch.from_numpy(imgs_np)
+                    .permute(0, 3, 1, 2)
+                    .contiguous()
                     .to(device=device, dtype=torch.float32)
                     / 255.0
                 )
 
-                # --- Forward pass (original view) ---
-                preds = raw_model(tensor_img)
-                neck_orig = [f[0].detach().float().cpu().numpy() for f in captured_neck]
-                neck_feats, neck_embs = compute_neck_features(neck_orig)
-                boxes_xyxy, probs, logits, dfl_logits, anchor_levels = unpack_head_outputs(
+                # --- Batched Forward pass (original view) ---
+                preds = raw_model(tensor_batch)
+                neck_orig_batch = [f.detach().float().cpu().numpy() for f in captured_neck]
+                boxes_b, probs_b, logits_b, dfl_b, anchor_levels = unpack_head_outputs_batch(
                     preds, detect_head
                 )
-                pred_feats, cls_max_conf, orig_bundle = extract_prediction_features(
-                    boxes_xyxy=boxes_xyxy,
-                    probs=probs,
-                    logits=logits,
-                    dfl_logits=dfl_logits,
-                    anchor_levels=anchor_levels,
-                    imgsz=imgsz,
-                )
 
-                # --- Optional TTA Horizontal-Flip pass ---
+                # --- Batched Ultralytics NMS for detection metrics (when labeled) ---
+                if with_labels and det_metrics is not None:
+                    decoded_batch = preds[0] if isinstance(preds, tuple) else preds
+                    nms_batch = non_max_suppression(
+                        decoded_batch,
+                        conf_thres=0.001,
+                        iou_thres=0.7,
+                        multi_label=True,
+                        max_det=300,
+                        end2end=end2end,
+                    )
+                else:
+                    nms_batch = None
+
+                # --- Optional batched TTA Horizontal-Flip pass ---
                 if use_tta:
-                    tensor_flip = torch.flip(tensor_img, dims=[3])
+                    tensor_flip = torch.flip(tensor_batch, dims=[3])
                     preds_flip = raw_model(tensor_flip)
-                    neck_flip = [f[0].detach().float().cpu().numpy() for f in captured_neck]
-                    _, neck_embs_flip = compute_neck_features(neck_flip)
-                    f_boxes, f_probs, f_logits, f_dfl, f_levels = unpack_head_outputs(
+                    neck_flip_batch = [f.detach().float().cpu().numpy() for f in captured_neck]
+                    f_boxes_b, f_probs_b, f_logits_b, f_dfl_b, f_levels = unpack_head_outputs_batch(
                         preds_flip, detect_head
                     )
-                    _, _, flip_bundle = extract_prediction_features(
-                        boxes_xyxy=f_boxes,
-                        probs=f_probs,
-                        logits=f_logits,
-                        dfl_logits=f_dfl,
-                        anchor_levels=f_levels,
-                        imgsz=imgsz,
-                    )
-                    tta_feats = compute_tta_consistency_features(
-                        orig_bundle=orig_bundle,
-                        flip_bundle=flip_bundle,
-                        emb_p4_orig=neck_embs[1],
-                        emb_p4_flip=neck_embs_flip[1],
-                        emb_p5_orig=neck_embs[2],
-                        emb_p5_flip=neck_embs_flip[2],
-                        imgsz=imgsz,
-                    )
                 else:
-                    tta_feats = {}
+                    neck_flip_batch = None
+                    f_boxes_b = f_probs_b = f_logits_b = f_dfl_b = f_levels = None
 
-                # --- Family 7: Image intrinsic complexity ---
-                img_feats = compute_image_complexity(img_rgb)
+                # --- Per-image feature extraction, exact loss, and detection matching ---
+                for bi in range(cur_bs):
+                    (
+                        split,
+                        img_id,
+                        img_path,
+                        _img_lb,
+                        _orig_hw,
+                        _scale,
+                        _pad_left,
+                        _pad_top,
+                        img_feats,
+                        gt_cls_np,
+                        gt_lb_xywh,
+                    ) = prepped[bi]
 
-                # --- Ground-truth per-image YOLO loss (target y) + detection metrics ---
-                if with_labels and criterion is not None:
-                    gt_cls_np, gt_xywh_np = load_yolo_labels(lbl_path)
-                    gt_lb_xywh = transform_gt_to_letterbox(
-                        gt_xywh_np, orig_hw, scale, pad_left, pad_top, imgsz
+                    neck_orig = [arr[bi] for arr in neck_orig_batch]
+                    neck_feats, neck_embs = compute_neck_features(neck_orig)
+                    pred_feats, cls_max_conf, orig_bundle = extract_prediction_features(
+                        boxes_xyxy=boxes_b[bi],
+                        probs=probs_b[bi],
+                        logits=logits_b[bi],
+                        dfl_logits=dfl_b[bi] if dfl_b is not None else None,
+                        anchor_levels=anchor_levels,
+                        imgsz=imgsz,
                     )
-                    n_gt = int(len(gt_cls_np))
-                    batch = {
-                        "batch_idx": torch.zeros(n_gt, dtype=torch.float32, device=device),
-                        "cls": torch.from_numpy(gt_cls_np.reshape(n_gt, 1)).to(device),
-                        "bboxes": torch.from_numpy(gt_lb_xywh.reshape(n_gt, 4)).to(device),
-                    }
-                    _, loss_items = criterion(preds, batch)
-                    if isinstance(loss_items, dict):
-                        def _get_loss(keys: tuple[str, ...]) -> float:
-                            for k in keys:
-                                if k in loss_items:
-                                    v = loss_items[k]
-                                    return float(v.item() if hasattr(v, "item") else v)
-                            return 0.0
 
-                        l_box = _get_loss(("box", "box_loss"))
-                        l_cls = _get_loss(("cls", "cls_loss"))
-                        l_dfl = _get_loss(("dfl", "dfl_loss"))
-                    else:
-                        l_box = float(loss_items[0].item())
-                        l_cls = float(loss_items[1].item())
-                        l_dfl = float(loss_items[2].item())
-                    l_tot = l_box + l_cls + l_dfl
-
-                    # Exact Ultralytics NMS + 10-IoU matching in the same forward pass
-                    if det_metrics is not None:
-                        decoded = preds[0] if isinstance(preds, tuple) else preds
-                        nms_out = non_max_suppression(
-                            decoded,
-                            conf_thres=0.001,
-                            iou_thres=0.7,
-                            multi_label=True,
-                            max_det=300,
-                            end2end=end2end,
-                        )[0]
-                        pred_boxes = nms_out[:, :4]
-                        pred_conf = nms_out[:, 4].detach().cpu().numpy()
-                        pred_cls_t = nms_out[:, 5]
-                        pred_cls_np = pred_cls_t.detach().cpu().numpy()
-
-                        if n_gt > 0:
-                            xc = gt_lb_xywh[:, 0] * imgsz
-                            yc = gt_lb_xywh[:, 1] * imgsz
-                            bw = gt_lb_xywh[:, 2] * imgsz
-                            bh = gt_lb_xywh[:, 3] * imgsz
-                            gt_xyxy = np.stack(
-                                [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0],
-                                axis=1,
-                            ).astype(np.float32)
-                            gt_boxes_t = torch.from_numpy(gt_xyxy).to(device)
-                            gt_cls_t = torch.from_numpy(gt_cls_np).to(device)
-                        else:
-                            gt_boxes_t = torch.zeros((0, 4), dtype=torch.float32, device=device)
-                            gt_cls_t = torch.zeros((0,), dtype=torch.float32, device=device)
-
-                        if n_gt == 0 or len(pred_cls_t) == 0:
-                            tp_mat = np.zeros((len(pred_cls_t), len(iouv)), dtype=bool)
-                        else:
-                            iou_mat = (
-                                box_iou(gt_boxes_t, pred_boxes)
-                                * (gt_cls_t[:, None] == pred_cls_t)
-                            ).detach().cpu().numpy()
-                            tp_mat = _match_iou(iou_mat, iouv)
-
-                        det_metrics.update_stats(
-                            {
-                                "tp": tp_mat,
-                                "conf": pred_conf,
-                                "pred_cls": pred_cls_np,
-                                "target_cls": gt_cls_np,
-                                "target_img": np.unique(gt_cls_np),
-                                "im_name": f"{split}/{img_path.name}",
-                            }
+                    if use_tta and neck_flip_batch is not None and f_boxes_b is not None:
+                        neck_flip = [arr[bi] for arr in neck_flip_batch]
+                        _, neck_embs_flip = compute_neck_features(neck_flip)
+                        _, _, flip_bundle = extract_prediction_features(
+                            boxes_xyxy=f_boxes_b[bi],
+                            probs=f_probs_b[bi],
+                            logits=f_logits_b[bi],
+                            dfl_logits=f_dfl_b[bi] if f_dfl_b is not None else None,
+                            anchor_levels=f_levels,
+                            imgsz=imgsz,
                         )
+                        tta_feats = compute_tta_consistency_features(
+                            orig_bundle=orig_bundle,
+                            flip_bundle=flip_bundle,
+                            emb_p4_orig=neck_embs[1],
+                            emb_p4_flip=neck_embs_flip[1],
+                            emb_p5_orig=neck_embs[2],
+                            emb_p5_flip=neck_embs_flip[2],
+                            imgsz=imgsz,
+                        )
+                    else:
+                        tta_feats = {}
 
-                        # Per-image P/R/F1 at conf >= 0.25 and IoU >= 0.50
-                        mask_025 = pred_conf >= 0.25
-                        n_pred_025 = int(np.sum(mask_025))
-                        tp_img = int(np.sum(tp_mat[mask_025, 0])) if n_pred_025 > 0 else 0
-                        fp_img = n_pred_025 - tp_img
-                        fn_img = n_gt - tp_img
-                        tp_025_total += tp_img
-                        fp_025_total += fp_img
-                        fn_025_total += fn_img
-                        if n_pred_025 == 0 and n_gt == 0:
-                            p_img = r_img = f1_img = 1.0
+                    # Ground-truth exact per-image YOLO loss (sliced from batched head outputs)
+                    if with_labels and criterion is not None:
+                        n_gt = int(len(gt_cls_np))
+                        batch_gt = {
+                            "batch_idx": torch.zeros(n_gt, dtype=torch.float32, device=device),
+                            "cls": torch.from_numpy(gt_cls_np.reshape(n_gt, 1)).to(device),
+                            "bboxes": torch.from_numpy(gt_lb_xywh.reshape(n_gt, 4)).to(device),
+                        }
+                        preds_item = preds if cur_bs == 1 else slice_preds_for_item(preds, bi)
+                        _, loss_items = criterion(preds_item, batch_gt)
+                        if isinstance(loss_items, dict):
+                            def _get_loss(keys: tuple[str, ...]) -> float:
+                                for k in keys:
+                                    if k in loss_items:
+                                        v = loss_items[k]
+                                        return float(v.item() if hasattr(v, "item") else v)
+                                return 0.0
+
+                            l_box = _get_loss(("box", "box_loss"))
+                            l_cls = _get_loss(("cls", "cls_loss"))
+                            l_dfl = _get_loss(("dfl", "dfl_loss"))
                         else:
-                            p_img = tp_img / n_pred_025 if n_pred_025 > 0 else 0.0
-                            r_img = tp_img / n_gt if n_gt > 0 else 0.0
-                            f1_img = (2.0 * p_img * r_img / (p_img + r_img)) if (p_img + r_img) > 0 else 0.0
-                        img_p_025_list.append(float(p_img))
-                        img_r_025_list.append(float(r_img))
-                        img_f1_025_list.append(float(f1_img))
-                else:
-                    n_gt = -1
-                    l_box = l_cls = l_dfl = l_tot = float("nan")
+                            l_box = float(loss_items[0].item())
+                            l_cls = float(loss_items[1].item())
+                            l_dfl = float(loss_items[2].item())
+                        l_tot = l_box + l_cls + l_dfl
 
-                row: dict[str, float] = {}
-                row.update(neck_feats)
-                row.update(pred_feats)
-                row.update(tta_feats)
-                row.update(img_feats)
-                tabular_rows.append(row)
+                        # Detection matching for mAP50-95 / mAP50 / mAP75 / P / R / F1
+                        if det_metrics is not None and nms_batch is not None:
+                            nms_out = nms_batch[bi]
+                            pred_boxes = nms_out[:, :4]
+                            pred_conf = nms_out[:, 4].detach().cpu().numpy()
+                            pred_cls_t = nms_out[:, 5]
+                            pred_cls_np = pred_cls_t.detach().cpu().numpy()
 
-                emb_p3_list.append(neck_embs[0])
-                emb_p4_list.append(neck_embs[1])
-                emb_p5_list.append(neck_embs[2])
-                class_max_conf_list.append(cls_max_conf)
-                loss_total_list.append(l_tot)
-                loss_box_list.append(l_box)
-                loss_cls_list.append(l_cls)
-                loss_dfl_list.append(l_dfl)
-                num_gt_list.append(n_gt)
-                image_ids.append(img_id)
-                split_names.append(split)
+                            if n_gt > 0:
+                                xc = gt_lb_xywh[:, 0] * imgsz
+                                yc = gt_lb_xywh[:, 1] * imgsz
+                                bw = gt_lb_xywh[:, 2] * imgsz
+                                bh = gt_lb_xywh[:, 3] * imgsz
+                                gt_xyxy = np.stack(
+                                    [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0],
+                                    axis=1,
+                                ).astype(np.float32)
+                                gt_boxes_t = torch.from_numpy(gt_xyxy).to(device)
+                                gt_cls_t = torch.from_numpy(gt_cls_np).to(device)
+                            else:
+                                gt_boxes_t = torch.zeros((0, 4), dtype=torch.float32, device=device)
+                                gt_cls_t = torch.zeros((0,), dtype=torch.float32, device=device)
 
-                if idx % 50 == 0 or idx == len(samples):
-                    print(f"  processed {idx:5d}/{len(samples)}", flush=True)
+                            if n_gt == 0 or len(pred_cls_t) == 0:
+                                tp_mat = np.zeros((len(pred_cls_t), len(iouv)), dtype=bool)
+                            else:
+                                iou_mat = (
+                                    box_iou(gt_boxes_t, pred_boxes)
+                                    * (gt_cls_t[:, None] == pred_cls_t)
+                                ).detach().cpu().numpy()
+                                tp_mat = _match_iou(iou_mat, iouv)
+
+                            det_metrics.update_stats(
+                                {
+                                    "tp": tp_mat,
+                                    "conf": pred_conf,
+                                    "pred_cls": pred_cls_np,
+                                    "target_cls": gt_cls_np,
+                                    "target_img": np.unique(gt_cls_np),
+                                    "im_name": f"{split}/{img_path.name}",
+                                }
+                            )
+
+                            mask_025 = pred_conf >= 0.25
+                            n_pred_025 = int(np.sum(mask_025))
+                            tp_img = int(np.sum(tp_mat[mask_025, 0])) if n_pred_025 > 0 else 0
+                            fp_img = n_pred_025 - tp_img
+                            fn_img = n_gt - tp_img
+                            tp_025_total += tp_img
+                            fp_025_total += fp_img
+                            fn_025_total += fn_img
+                            if n_pred_025 == 0 and n_gt == 0:
+                                p_img = r_img = f1_img = 1.0
+                            else:
+                                p_img = tp_img / n_pred_025 if n_pred_025 > 0 else 0.0
+                                r_img = tp_img / n_gt if n_gt > 0 else 0.0
+                                f1_img = (
+                                    (2.0 * p_img * r_img / (p_img + r_img))
+                                    if (p_img + r_img) > 0
+                                    else 0.0
+                                )
+                            img_p_025_list.append(float(p_img))
+                            img_r_025_list.append(float(r_img))
+                            img_f1_025_list.append(float(f1_img))
+                    else:
+                        n_gt = -1
+                        l_box = l_cls = l_dfl = l_tot = float("nan")
+
+                    row: dict[str, float] = {}
+                    row.update(neck_feats)
+                    row.update(pred_feats)
+                    row.update(tta_feats)
+                    row.update(img_feats)
+                    tabular_rows.append(row)
+
+                    emb_p3_list.append(neck_embs[0])
+                    emb_p4_list.append(neck_embs[1])
+                    emb_p5_list.append(neck_embs[2])
+                    class_max_conf_list.append(cls_max_conf)
+                    loss_total_list.append(l_tot)
+                    loss_box_list.append(l_box)
+                    loss_cls_list.append(l_cls)
+                    loss_dfl_list.append(l_dfl)
+                    num_gt_list.append(n_gt)
+                    image_ids.append(img_id)
+                    split_names.append(split)
+
+                processed += cur_bs
+                if processed >= next_log_at or processed == len(samples):
+                    print(f"  processed {processed:5d}/{len(samples)}", flush=True)
+                    while next_log_at <= processed:
+                        next_log_at += log_interval
     finally:
         hook_handle.remove()
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     emb_p3 = np.stack(emb_p3_list, axis=0).astype(np.float32)
     emb_p4 = np.stack(emb_p4_list, axis=0).astype(np.float32)
@@ -1233,6 +1351,7 @@ def extract_dataset_npz(
         "data_dir": str(data_dir.resolve()),
         "splits": splits,
         "imgsz": imgsz,
+        "batch_size": batch_size,
         "use_tta": use_tta,
         "with_labels": with_labels,
         "ref_npz": str(ref_npz.resolve()) if ref_npz is not None else None,
@@ -1378,6 +1497,18 @@ def main() -> None:
         help="Output .npz path (default: data/al_features_trainval.npz)",
     )
     parser.add_argument("--imgsz", type=int, default=640, help="Inference image size (default: 640)")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=32,
+        help="GPU inference batch size (default: 32)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Number of CPU threads for parallel image loading/letterboxing (default: 4)",
+    )
     parser.add_argument("--device", type=str, default="", help="Device, e.g. '0' or 'cpu' (default: auto)")
     parser.add_argument(
         "--no-tta",
@@ -1418,6 +1549,8 @@ def main() -> None:
         splits=args.splits,
         out_npz=args.out,
         imgsz=args.imgsz,
+        batch_size=args.batch_size,
+        workers=args.workers,
         device_str=args.device,
         use_tta=not args.no_tta,
         with_labels=not args.no_labels,

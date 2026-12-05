@@ -34,14 +34,16 @@ N_SELECT=100
 VAL_RATIO="0.20"
 STRATEGY="topk"
 SEED=42
-YOLO_EPOCHS=100
+YOLO_EPOCHS=300
 YOLO_BATCH=64
-YOLO_PATIENCE=35
+YOLO_PATIENCE=75
 YOLO_IMGSZ=640
 LP_EPOCHS=120
 LP_BATCH=64
-LP_LR="1e-3"
-LP_FOLDS=5
+LP_LR="5e-6"
+LP_FOLDS=10
+EXTRACT_BATCH=32
+EXTRACT_WORKERS=10
 METRICS_CSV="performances.csv"
 
 usage() {
@@ -49,25 +51,29 @@ usage() {
 Usage: $0 [options]
 
 Options:
-  --max-cycles N     Stop after N cycles (default: 0 = infinite until test pool < --n-select)
-  --n-select N       Images dispatched from test per cycle (default: 100)
-  --val-ratio R      Fraction of selected images moved to val (default: 0.20)
-  --strategy STR     Dispatch strategy: topk | hybrid | random (default: topk)
-  --seed N           Random seed (default: 42)
-  --metrics-csv P    Iterative CSV output path (default: performances.csv)
-  -h, --help         Show this help message
+  --max-cycles N       Stop after N cycles (default: 0 = infinite until test pool < --n-select)
+  --n-select N         Images dispatched from test per cycle (default: 100)
+  --val-ratio R        Fraction of selected images moved to val (default: 0.20)
+  --strategy STR       Dispatch strategy: topk | hybrid | random (default: topk)
+  --extract-batch N    GPU batch size for feature/loss extraction (default: 32)
+  --extract-workers N  CPU threads for parallel image preprocessing (default: 4)
+  --seed N             Random seed (default: 42)
+  --metrics-csv P      Iterative CSV output path (default: performances.csv)
+  -h, --help           Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --max-cycles)  MAX_CYCLES="$2"; shift 2 ;;
-    --n-select)    N_SELECT="$2"; shift 2 ;;
-    --val-ratio)   VAL_RATIO="$2"; shift 2 ;;
-    --strategy)    STRATEGY="$2"; shift 2 ;;
-    --seed)        SEED="$2"; shift 2 ;;
-    --metrics-csv) METRICS_CSV="$2"; shift 2 ;;
-    -h|--help)     usage; exit 0 ;;
+    --max-cycles)      MAX_CYCLES="$2"; shift 2 ;;
+    --n-select)        N_SELECT="$2"; shift 2 ;;
+    --val-ratio)       VAL_RATIO="$2"; shift 2 ;;
+    --strategy)        STRATEGY="$2"; shift 2 ;;
+    --extract-batch)   EXTRACT_BATCH="$2"; shift 2 ;;
+    --extract-workers) EXTRACT_WORKERS="$2"; shift 2 ;;
+    --seed)            SEED="$2"; shift 2 ;;
+    --metrics-csv)     METRICS_CSV="$2"; shift 2 ;;
+    -h|--help)         usage; exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; usage; exit 1 ;;
   esac
 done
@@ -98,6 +104,7 @@ echo " Repo:        ${REPO_ROOT}"
 echo " Python:      ${PYTHON}"
 echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool test)"
 echo " Dispatch:    ${N_SELECT} imgs/cycle (val_ratio=${VAL_RATIO}, strategy=${STRATEGY})"
+echo " Extraction:  batch_size=${EXTRACT_BATCH}, workers=${EXTRACT_WORKERS}"
 echo " Metrics CSV: ${METRICS_CSV}"
 echo "========================================================================"
 
@@ -145,6 +152,8 @@ while true; do
     --weights runs/training/yolo12n/weights/best.pt \
     --data-dir data \
     --splits train val \
+    --batch-size "${EXTRACT_BATCH}" \
+    --workers "${EXTRACT_WORKERS}" \
     --out data/al_features_trainval.npz
 
   echo ""
@@ -153,12 +162,14 @@ while true; do
     --weights runs/training/yolo12n/weights/best.pt \
     --data-dir data \
     --splits test \
+    --batch-size "${EXTRACT_BATCH}" \
+    --workers "${EXTRACT_WORKERS}" \
     --ref-npz data/al_features_trainval.npz \
     --out data/al_features_test_eval.npz \
     --metrics-csv "${METRICS_CSV}"
 
   echo ""
-  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss (5-fold)..."
+  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss (${LP_FOLDS}-fold)..."
   "${PYTHON}" scripts/active_learning/train_loss_predictor.py \
     --trainval-npz data/al_features_trainval.npz \
     --test-npz data/al_features_test_eval.npz \

@@ -137,6 +137,8 @@ python scripts/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
   --splits train val \
+  --batch-size 32 \
+  --workers 4 \
   --out data/al_features_trainval.npz
 
 # 4b. Extraire le pool test SANS labels (mode Active Learning réel)
@@ -145,6 +147,8 @@ python scripts/active_learning/extract_features_and_loss.py \
   --data-dir data \
   --splits test \
   --no-labels \
+  --batch-size 32 \
+  --workers 4 \
   --ref-npz data/al_features_trainval.npz \
   --out data/al_features_test.npz
 
@@ -153,11 +157,13 @@ python scripts/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --data-dir data \
   --splits test \
+  --batch-size 32 \
+  --workers 4 \
   --ref-npz data/al_features_trainval.npz \
   --out data/al_features_test_eval.npz
 ```
 
-> **Option de vitesse :** ajoutez `--no-tta` pour désactiver la passe H-Flip (inférence 2× plus rapide).
+> **Options de vitesse :** ajustez `--batch-size` (défaut `32`) et `--workers` (défaut `4`) selon la VRAM/CPU disponibles ; ajoutez `--no-tta` pour désactiver la passe H-Flip (inférence 2× plus rapide).
 >
 > **Suivi itératif des performances (`performances.csv`) :** lors de l'extraction sur `test` avec labels (ou sur tout split labellisé si `--metrics-csv <chemin>` est précisé), le script calcule en une seule passe l'ensemble des métriques de détection Ultralytics (`mAP50_95`, `mAP50`, `mAP75`, `precision`, `recall`, `f1`, `fitness`, AP par classe, P/R/F1 par image à `conf >= 0.25`), les statistiques de loss (`total/box/cls/dfl`) et les corrélations **Spearman $\rho$**, puis ajoute une nouvelle ligne (`run_id` incrémenté automatiquement) dans `performances.csv` ainsi que le détail par classe dans `performances_per_class.csv`. Lorsque `train_loss_predictor.py` tourne ensuite sur le même `--test-npz`, il complète automatiquement la ligne correspondante dans `performances.csv` avec les scores `predictor_*` (Spearman $\rho$ OOF & Test, Pearson $r$, Kendall $\tau$, lift Top-10%, efficacité vs Oracle). Utilisez `--no-metrics-csv` pour désactiver l'écriture CSV.
 
@@ -258,15 +264,17 @@ python3 scripts/split_dataset.py --seed 42
 # 2. Entraînement YOLO12n
 python scripts/training/train_yolo12n.py --epochs 100 --batch 16 --exist-ok
 
-# 3. Extraction des features & losses (.npz)
+# 3. Extraction des features & losses (.npz) en batch
 python scripts/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --splits train val \
+  --batch-size 32 --workers 4 \
   --out data/al_features_trainval.npz
 
 python scripts/active_learning/extract_features_and_loss.py \
   --weights runs/training/yolo12n/weights/best.pt \
   --splits test \
+  --batch-size 32 --workers 4 \
   --ref-npz data/al_features_trainval.npz \
   --out data/al_features_test_eval.npz
 
@@ -280,4 +288,7 @@ python scripts/active_learning/train_loss_predictor.py \
 python scripts/active_learning/dispatch_selected_test.py \
   --predictions runs/loss_predictor/test_predictions.csv \
   --data-dir data --n-select 100 --val-ratio 0.20
+
+# Ou lancer toute la boucle (étapes 2 -> 5) en continu :
+./scripts/run_active_learning_loop.sh --extract-batch 32 --extract-workers 4
 ```

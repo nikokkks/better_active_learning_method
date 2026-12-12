@@ -46,6 +46,7 @@ try:
         kendalltau_b_numpy,
         pearsonr_numpy,
         top_k_capture_metrics,
+        top_n_capture_metrics,
         update_or_append_predictor_metrics,
     )
 except ImportError:
@@ -54,6 +55,7 @@ except ImportError:
         kendalltau_b_numpy,
         pearsonr_numpy,
         top_k_capture_metrics,
+        top_n_capture_metrics,
         update_or_append_predictor_metrics,
     )
 
@@ -105,6 +107,25 @@ def spearmanr_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.sum(rt * rp) / denom)
 
 
+def ndcg_at_frac(y_true: np.ndarray, y_pred: np.ndarray, frac: float = 0.20) -> float:
+    """Linear-gain NDCG@top-frac (no log compression -> emphasizes extreme losses)."""
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.asarray(y_pred, dtype=np.float64).ravel()
+    valid = np.isfinite(yt) & np.isfinite(yp)
+    yt, yp = yt[valid], yp[valid]
+    n = yt.size
+    if n < 3:
+        return float("nan")
+    k = max(2, int(round(frac * n)))
+    gains = np.maximum(yt, 0.0)
+    discounts = 1.0 / np.log2(np.arange(2, k + 2, dtype=np.float64))
+    ord_p = np.argsort(-yp)[:k]
+    ord_t = np.argsort(-yt)[:k]
+    dcg = float(np.sum(gains[ord_p] * discounts))
+    idcg = float(np.sum(gains[ord_t] * discounts))
+    return dcg / max(idcg, EPS)
+
+
 def moving_average_and_std(values: np.ndarray, window: int) -> tuple[np.ndarray, np.ndarray]:
     """Centered sliding-window moving average & std with adaptive edge windows."""
     vals = np.asarray(values, dtype=np.float64)
@@ -130,10 +151,11 @@ def moving_average_and_std(values: np.ndarray, window: int) -> tuple[np.ndarray,
 
 
 class RobustFeatureScaler:
-    """Standardize tabular features (median/IQR-safe + z-score + clipping) & L2-normalize embeddings."""
+    """Standardize tabular features with smooth asinh tail preservation & L2-normalize embeddings."""
 
-    def __init__(self, clip_val: float = 5.0) -> None:
+    def __init__(self, clip_val: float = 10.0, use_asinh: bool = True) -> None:
         self.clip_val = clip_val
+        self.use_asinh = use_asinh
         self.mean_: np.ndarray | None = None
         self.std_: np.ndarray | None = None
 
@@ -148,6 +170,9 @@ class RobustFeatureScaler:
         assert self.mean_ is not None and self.std_ is not None
         clean = np.nan_to_num(x_tab, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
         z = (clean - self.mean_) / self.std_
+        if self.use_asinh:
+            # Smoothly preserves extreme upper-tail ordering without hard-clipping outliers
+            return (2.0 * np.arcsinh(z / 2.0)).astype(np.float32)
         return np.clip(z, -self.clip_val, self.clip_val).astype(np.float32)
 
     @staticmethod
@@ -161,26 +186,31 @@ def standardize_targets_intra_split(
     y_mat: np.ndarray,
     split_ids: np.ndarray,
     ref_stats: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    use_log: bool = False,
 ) -> tuple[np.ndarray, dict[int, tuple[np.ndarray, np.ndarray]]]:
-    """Compute intra-split z-scored log1p(loss) targets [N, 4] to remove train/val offset."""
-    y_log = np.log1p(np.maximum(y_mat, 0.0)).astype(np.float32)
-    out = np.zeros_like(y_log, dtype=np.float32)
+    """Compute intra-split z-scored loss targets [N, 4] (linear by default to preserve upper tail)."""
+    y_t = (
+        np.log1p(np.maximum(y_mat, 0.0)).astype(np.float32)
+        if use_log
+        else np.maximum(y_mat, 0.0).astype(np.float32)
+    )
+    out = np.zeros_like(y_t, dtype=np.float32)
     stats: dict[int, tuple[np.ndarray, np.ndarray]] = {} if ref_stats is None else dict(ref_stats)
 
     for sid in np.unique(split_ids):
         mask = split_ids == sid
         if ref_stats is None or int(sid) not in stats:
-            mu = y_log[mask].mean(axis=0, keepdims=True)
-            sd = y_log[mask].std(axis=0, keepdims=True)
+            mu = y_t[mask].mean(axis=0, keepdims=True)
+            sd = y_t[mask].std(axis=0, keepdims=True)
             sd = np.where(sd < 1e-6, 1.0, sd).astype(np.float32)
             stats[int(sid)] = (mu.astype(np.float32), sd)
         mu, sd = stats[int(sid)]
-        out[mask] = (y_log[mask] - mu) / sd
+        out[mask] = (y_t[mask] - mu) / sd
     return out, stats
 
 
 # ---------------------------------------------------------------------------
-# Deep Learning Model: Multi-Branch Gated Attention YOLO Loss Predictor
+# Deep Learning Model: Multi-Branch Gated Attention RF-DETR Loss Predictor
 # ---------------------------------------------------------------------------
 
 
@@ -203,14 +233,15 @@ class ResidualMLPBlock(nn.Module):
 
 
 class MultiScaleNeckAttentionEncoder(nn.Module):
-    """Project P3, P4, P5 Neck embeddings and fuse via learned scale attention."""
+    """Project P3, P4, P5 Neck embeddings and fuse via learned scale attention + residual refinement."""
 
-    def __init__(self, d_p3: int, d_p4: int, d_p5: int, d_out: int = 32, dropout: float = 0.30) -> None:
+    def __init__(self, d_p3: int, d_p4: int, d_p5: int, d_out: int = 64, dropout: float = 0.40) -> None:
         super().__init__()
         self.proj_p3 = nn.Sequential(nn.Linear(d_p3, d_out), nn.LayerNorm(d_out), nn.SiLU(), nn.Dropout(dropout))
         self.proj_p4 = nn.Sequential(nn.Linear(d_p4, d_out), nn.LayerNorm(d_out), nn.SiLU(), nn.Dropout(dropout))
         self.proj_p5 = nn.Sequential(nn.Linear(d_p5, d_out), nn.LayerNorm(d_out), nn.SiLU(), nn.Dropout(dropout))
-        self.attn_score = nn.Sequential(nn.Linear(d_out, d_out // 2), nn.Tanh(), nn.Linear(d_out // 2, 1))
+        self.attn_score = nn.Sequential(nn.Linear(d_out, max(16, d_out // 2)), nn.Tanh(), nn.Linear(max(16, d_out // 2), 1))
+        self.refine = ResidualMLPBlock(d_out, dropout=dropout)
 
     def forward(self, p3: torch.Tensor, p4: torch.Tensor, p5: torch.Tensor) -> torch.Tensor:
         h3 = self.proj_p3(p3)
@@ -218,11 +249,12 @@ class MultiScaleNeckAttentionEncoder(nn.Module):
         h5 = self.proj_p5(p5)
         stacked = torch.stack([h3, h4, h5], dim=1)  # [B, 3, d_out]
         weights = torch.softmax(self.attn_score(stacked), dim=1)  # [B, 3, 1]
-        return torch.sum(stacked * weights, dim=1)  # [B, d_out]
+        fused = torch.sum(stacked * weights, dim=1)  # [B, d_out]
+        return self.refine(fused)
 
 
 class YOLOLossPredictorNet(nn.Module):
-    """Multi-modal Deep Learning architecture predicting per-image YOLO loss difficulty."""
+    """Deeper multi-modal Deep Learning architecture predicting per-image RF-DETR loss difficulty."""
 
     def __init__(
         self,
@@ -231,17 +263,22 @@ class YOLOLossPredictorNet(nn.Module):
         d_p4: int,
         d_p5: int,
         d_cls: int,
-        hidden_tab: int = 64,
-        hidden_neck: int = 32,
-        hidden_cls: int = 16,
-        dropout: float = 0.30,
+        d_hs: int = 0,
+        hidden_tab: int = 192,
+        hidden_neck: int = 64,
+        hidden_cls: int = 32,
+        hidden_hs: int = 64,
+        dropout: float = 0.40,
     ) -> None:
         super().__init__()
+        self.use_hs = d_hs > 0
         # Learnable feature-wise soft gate (suppresses noisy tabular features)
         self.tab_gate = nn.Sequential(
-            nn.Linear(d_tab, max(16, d_tab // 4)),
+            nn.Linear(d_tab, max(32, d_tab // 2)),
+            nn.LayerNorm(max(32, d_tab // 2)),
             nn.SiLU(),
-            nn.Linear(max(16, d_tab // 4), d_tab),
+            nn.Dropout(dropout * 0.5),
+            nn.Linear(max(32, d_tab // 2), d_tab),
             nn.Sigmoid(),
         )
         self.tab_encoder = nn.Sequential(
@@ -249,6 +286,7 @@ class YOLOLossPredictorNet(nn.Module):
             nn.LayerNorm(hidden_tab),
             nn.SiLU(),
             nn.Dropout(dropout),
+            ResidualMLPBlock(hidden_tab, dropout=dropout),
             ResidualMLPBlock(hidden_tab, dropout=dropout),
         )
         self.neck_encoder = MultiScaleNeckAttentionEncoder(
@@ -262,16 +300,32 @@ class YOLOLossPredictorNet(nn.Module):
         )
 
         fusion_dim = hidden_tab + hidden_neck + hidden_cls
-        self.fusion = nn.Sequential(
+        if self.use_hs:
+            self.hs_encoder = nn.Sequential(
+                nn.Linear(d_hs, hidden_hs),
+                nn.LayerNorm(hidden_hs),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                ResidualMLPBlock(hidden_hs, dropout=dropout),
+            )
+            fusion_dim += hidden_hs
+        else:
+            self.hs_encoder = None
+
+        self.fusion_in = nn.Sequential(
             nn.Linear(fusion_dim, hidden_tab),
             nn.LayerNorm(hidden_tab),
             nn.SiLU(),
             nn.Dropout(dropout),
-            ResidualMLPBlock(hidden_tab, dropout=dropout),
         )
-        # 4 outputs: [total, box, cls, dfl]
-        self.head_components = nn.Linear(hidden_tab, 3)  # box, cls, dfl
-        self.head_total_delta = nn.Linear(hidden_tab, 1)  # residual on top of component sum
+        self.fusion_blocks = nn.Sequential(
+            ResidualMLPBlock(hidden_tab, dropout=dropout),
+            ResidualMLPBlock(hidden_tab, dropout=dropout),
+            nn.LayerNorm(hidden_tab),
+        )
+        # 4 outputs: [total, box_l1, cls_ce, giou]
+        self.head_components = nn.Linear(hidden_tab, 3)
+        self.head_total_delta = nn.Linear(hidden_tab, 1)
 
     def forward(
         self,
@@ -280,56 +334,124 @@ class YOLOLossPredictorNet(nn.Module):
         emb_p4: torch.Tensor,
         emb_p5: torch.Tensor,
         cls_conf: torch.Tensor,
+        emb_hs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         gated_tab = x_tab * (2.0 * self.tab_gate(x_tab))
-        h_tab = self.tab_encoder(gated_tab)
-        h_neck = self.neck_encoder(emb_p3, emb_p4, emb_p5)
-        h_cls = self.cls_encoder(cls_conf)
+        tab_h = self.tab_encoder(gated_tab)
+        parts = [
+            tab_h,
+            self.neck_encoder(emb_p3, emb_p4, emb_p5),
+            self.cls_encoder(cls_conf),
+        ]
+        if self.use_hs and self.hs_encoder is not None and emb_hs is not None:
+            parts.append(self.hs_encoder(emb_hs))
 
-        fused = self.fusion(torch.cat([h_tab, h_neck, h_cls], dim=1))
-        comp = self.head_components(fused)  # [B, 3] = (box, cls, dfl)
+        fused = self.fusion_blocks(self.fusion_in(torch.cat(parts, dim=1)) + tab_h)
+        comp = self.head_components(fused)  # [B, 3] = (box_l1, cls_ce, giou)
         total = comp.mean(dim=1, keepdim=True) + self.head_total_delta(fused)
-        return torch.cat([total, comp], dim=1)  # [B, 4] = (total, box, cls, dfl)
+        return torch.cat([total, comp], dim=1)  # [B, 4] = (total, box_l1, cls_ce, giou)
 
 
 # ---------------------------------------------------------------------------
-# Intra-Split Pairwise Ranking + Auxiliary Huber Loss
+# Top-Heavy Split-Aware Ranking + ListNet + Asymmetric Pinball Loss
 # ---------------------------------------------------------------------------
 
 
 class IntraSplitMultiTaskRankingLoss(nn.Module):
-    """Combine intra-split weighted RankNet pairwise loss with standardized Huber loss."""
+    """Top-heavy split-aware objective tailored to maximize upper-tail Active Learning capture.
+
+    Combines:
+      1. Explicit val/train split reweighting (eliminates the 16:1 memorized-train pair dominance).
+      2. Top-heavy pairwise RankNet weighted by `(0.15 + rank_pct(y_i)^gamma) * (y_i - y_j) / std`.
+      3. Upper-tail ListNet cross-entropy using sharp `softmax(y_std / tau_y)` on linear losses.
+      4. Asymmetric upper-tail Pinball regression (`tau=0.85`, weighted by `(1 + relu(y_std))^1.5`)
+         penalizing under-prediction of extreme losses far more than over-prediction of easy images.
+    """
 
     def __init__(
         self,
-        task_weights: tuple[float, float, float, float] = (0.55, 0.15, 0.15, 0.15),
-        huber_weight: float = 0.25,
+        task_weights: tuple[float, float, float, float] = (0.60, 0.13, 0.14, 0.13),
+        val_weight: float = 0.70,
+        top_gamma: float = 3.0,
+        listnet_weight: float = 0.50,
+        listnet_tau_y: float = 0.60,
+        pinball_weight: float = 0.25,
+        pinball_tau: float = 0.85,
         rank_margin: float = 0.05,
         temperature: float = 1.0,
+        legacy_mode: bool = False,
     ) -> None:
         super().__init__()
         self.task_weights = task_weights
-        self.huber_weight = huber_weight
-        self.rank_margin = rank_margin
-        self.temperature = temperature
+        self.val_weight = float(val_weight)
+        self.top_gamma = float(top_gamma)
+        self.listnet_weight = float(listnet_weight)
+        self.listnet_tau_y = float(listnet_tau_y)
+        self.pinball_weight = float(pinball_weight)
+        self.pinball_tau = float(pinball_tau)
+        self.rank_margin = float(rank_margin)
+        self.temperature = float(temperature)
+        self.legacy_mode = bool(legacy_mode)
 
-    def _pairwise_rank_loss(
+    def _split_top_heavy_loss(
+        self,
+        pred: torch.Tensor,
+        y_raw: torch.Tensor,
+        y_std: torch.Tensor,
+    ) -> torch.Tensor:
+        n = pred.shape[0]
+        if n < 3:
+            return pred.new_tensor(0.0)
+
+        # 1. Top-heavy pairwise ranking (emphasizes inversions involving highest true losses)
+        diff_y = y_raw.unsqueeze(1) - y_raw.unsqueeze(0)
+        diff_p = pred.unsqueeze(1) - pred.unsqueeze(0)
+        valid = diff_y > self.rank_margin
+        if valid.any():
+            order = torch.argsort(y_raw)
+            ranks = torch.empty_like(y_raw)
+            ranks[order] = torch.linspace(0.0, 1.0, n, device=y_raw.device, dtype=y_raw.dtype)
+            rank_hi = ranks.unsqueeze(1).expand(n, n)
+            top_focus = 0.15 + rank_hi.pow(self.top_gamma)
+            y_scale = y_raw.std().clamp_min(0.25)
+            pair_w = (top_focus[valid] * (diff_y[valid] / y_scale)).detach()
+            rank_l = (
+                F.softplus(-diff_p[valid] / self.temperature) * pair_w
+            ).sum() / pair_w.sum().clamp_min(EPS)
+        else:
+            rank_l = pred.new_tensor(0.0)
+
+        # 2. Sharp upper-tail ListNet distribution matching on linear (non-log) z-scored loss
+        if self.listnet_weight > 0.0:
+            p_true = F.softmax(y_std / self.listnet_tau_y, dim=0).detach()
+            log_p_pred = F.log_softmax(pred / self.temperature, dim=0)
+            listnet_l = -(p_true * log_p_pred).sum()
+        else:
+            listnet_l = pred.new_tensor(0.0)
+
+        # 3. Asymmetric upper-tail Pinball loss (heavy penalty for missing extreme losses)
+        if self.pinball_weight > 0.0:
+            err = y_std - pred
+            pinball = torch.maximum(self.pinball_tau * err, (self.pinball_tau - 1.0) * err)
+            tail_w = (1.0 + F.relu(y_std)).pow(1.5).detach()
+            reg_l = (pinball * tail_w).sum() / tail_w.sum().clamp_min(EPS)
+        else:
+            reg_l = pred.new_tensor(0.0)
+
+        return rank_l + self.listnet_weight * listnet_l + self.pinball_weight * reg_l
+
+    def _legacy_pairwise_rank_loss(
         self,
         pred: torch.Tensor,
         target_raw: torch.Tensor,
         split_ids: torch.Tensor,
     ) -> torch.Tensor:
-        # Pairwise differences [B, B]
         diff_y = target_raw.unsqueeze(1) - target_raw.unsqueeze(0)
         diff_p = pred.unsqueeze(1) - pred.unsqueeze(0)
-
         same_split = split_ids.unsqueeze(1) == split_ids.unsqueeze(0)
-        # Only compare strictly ordered pairs from the SAME YOLO split
         valid_mask = same_split & (diff_y > self.rank_margin)
         if not valid_mask.any():
             return pred.new_tensor(0.0)
-
-        # Weight pairs gently by log-gap magnitude so clear orderings dominate
         pair_w = torch.log1p(diff_y[valid_mask]).detach()
         ranknet = F.softplus(-diff_p[valid_mask] / self.temperature)
         return (ranknet * pair_w).sum() / pair_w.sum().clamp_min(EPS)
@@ -342,10 +464,36 @@ class IntraSplitMultiTaskRankingLoss(nn.Module):
         split_ids: torch.Tensor,
     ) -> torch.Tensor:
         total_loss = preds.new_tensor(0.0)
+        if self.legacy_mode:
+            for col, w in enumerate(self.task_weights):
+                rank_l = self._legacy_pairwise_rank_loss(preds[:, col], y_raw[:, col], split_ids)
+                huber_l = F.smooth_l1_loss(preds[:, col], y_std[:, col], beta=1.0)
+                total_loss = total_loss + w * (rank_l + 0.25 * huber_l)
+            return total_loss
+
+        tr_mask = split_ids == 0
+        va_mask = split_ids == 1
+        has_tr = int(tr_mask.sum().item()) >= 3
+        has_va = int(va_mask.sum().item()) >= 3
+
         for col, w in enumerate(self.task_weights):
-            rank_l = self._pairwise_rank_loss(preds[:, col], y_raw[:, col], split_ids)
-            huber_l = F.smooth_l1_loss(preds[:, col], y_std[:, col], beta=1.0)
-            total_loss = total_loss + w * (rank_l + self.huber_weight * huber_l)
+            if has_tr and has_va:
+                l_tr = self._split_top_heavy_loss(preds[tr_mask, col], y_raw[tr_mask, col], y_std[tr_mask, col])
+                l_va = self._split_top_heavy_loss(preds[va_mask, col], y_raw[va_mask, col], y_std[va_mask, col])
+                total_loss = total_loss + w * ((1.0 - self.val_weight) * l_tr + self.val_weight * l_va)
+            elif has_va:
+                total_loss = total_loss + w * self._split_top_heavy_loss(
+                    preds[va_mask, col], y_raw[va_mask, col], y_std[va_mask, col]
+                )
+            elif has_tr:
+                total_loss = total_loss + w * self._split_top_heavy_loss(
+                    preds[tr_mask, col], y_raw[tr_mask, col], y_std[tr_mask, col]
+                )
+            else:
+                # Fallback for any other single split (e.g. test evaluation)
+                total_loss = total_loss + w * self._split_top_heavy_loss(
+                    preds[:, col], y_raw[:, col], y_std[:, col]
+                )
         return total_loss
 
 
@@ -377,14 +525,20 @@ def load_al_npz(npz_path: Path) -> dict[str, Any]:
             meta_dict = json.loads(str(d["metadata_json"].item()))
         except Exception:
             meta_dict = {}
+    emb_hs = d["emb_hs"].astype(np.float32) if "emb_hs" in d else None
+    img_prec = d["img_precision_at_025"].astype(np.float32) if "img_precision_at_025" in d else None
+    img_f1 = d["img_f1_at_025"].astype(np.float32) if "img_f1_at_025" in d else None
     return {
         "X_tabular": d["X_tabular"].astype(np.float32),
         "feature_names": [str(f) for f in d["feature_names"].tolist()],
         "emb_p3": d["emb_p3"].astype(np.float32),
         "emb_p4": d["emb_p4"].astype(np.float32),
         "emb_p5": d["emb_p5"].astype(np.float32),
+        "emb_hs": emb_hs,
         "class_max_conf": d["class_max_conf"].astype(np.float32),
         "y_mat": y_mat,
+        "img_precision_at_025": img_prec,
+        "img_f1_at_025": img_f1,
         "splits_str": splits_str,
         "split_ids": split_ids,
         "image_ids": [str(x) for x in d["image_ids"].tolist()],
@@ -675,18 +829,30 @@ def train_and_evaluate(
     trainval_npz: Path,
     out_dir: Path,
     test_npz: Path | None = None,
-    epochs: int = 120,
+    epochs: int = 500,
     batch_size: int = 64,
-    lr: float = 1e-3,
-    weight_decay: float = 1e-2,
-    dropout: float = 0.30,
-    input_noise_std: float = 0.05,
+    lr: float = 1e-4,
+    weight_decay: float = 5e-2,
+    dropout: float = 0.45,
+    input_noise_std: float = 0.08,
+    emb_noise_std: float = 0.05,
+    hidden_tab: int = 192,
+    hidden_neck: int = 64,
+    hidden_cls: int = 32,
+    hidden_hs: int = 64,
     n_folds: int = 5,
     seed: int = 42,
     ma_window: int | None = None,
     device_str: str = "",
     metrics_csv: Path | None = None,
     disable_metrics_csv: bool = False,
+    val_weight: float = 0.70,
+    top_gamma: float = 3.0,
+    listnet_weight: float = 0.50,
+    listnet_tau_y: float = 0.60,
+    pinball_weight: float = 0.25,
+    pinball_tau: float = 0.85,
+    legacy_loss: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -705,14 +871,40 @@ def train_and_evaluate(
     d_p4 = tv["emb_p4"].shape[1]
     d_p5 = tv["emb_p5"].shape[1]
     d_cls = tv["class_max_conf"].shape[1]
+    has_hs = tv["emb_hs"] is not None and (te is None or te["emb_hs"] is not None)
+    d_hs = int(tv["emb_hs"].shape[1]) if has_hs and tv["emb_hs"] is not None else 0
 
     folds = make_stratified_folds(tv["split_ids"], tv["y_mat"][:, 0], n_folds=n_folds, seed=seed)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    _tmp_net = YOLOLossPredictorNet(
+        d_tab=d_tab,
+        d_p3=d_p3,
+        d_p4=d_p4,
+        d_p5=d_p5,
+        d_cls=d_cls,
+        d_hs=d_hs,
+        hidden_tab=hidden_tab,
+        hidden_neck=hidden_neck,
+        hidden_cls=hidden_cls,
+        hidden_hs=hidden_hs,
+        dropout=dropout,
+    )
+    n_params = sum(p.numel() for p in _tmp_net.parameters())
+    del _tmp_net
+
+    loss_desc = (
+        "legacy(RankNet+Huber)"
+        if legacy_loss
+        else f"TopHeavy(val_w={val_weight:.2f}, gamma={top_gamma:.1f}, listnet={listnet_weight:.2f}@tau={listnet_tau_y:.2f}, pinball={pinball_weight:.2f}@tau={pinball_tau:.2f})"
+    )
     print(
         f"[init] Samples={n_tv} (train={int(np.sum(tv['split_ids']==0))}, "
         f"val={int(np.sum(tv['split_ids']==1))}) | d_tab={d_tab} | "
-        f"P3/P4/P5=({d_p3},{d_p4},{d_p5}) | folds={len(folds)} | device={device}"
+        f"P3/P4/P5/HS=({d_p3},{d_p4},{d_p5},{d_hs}) | folds={len(folds)} | device={device}\n"
+        f"[init] Model=YOLOLossPredictorNet(tab={hidden_tab}, neck={hidden_neck}, hs={hidden_hs}, cls={hidden_cls}, "
+        f"dropout={dropout:.2f}, params={n_params:,}) | epochs={epochs} | lr={lr:g} | wd={weight_decay:g}\n"
+        f"[init] Objective={loss_desc}"
     )
 
     oof_preds = np.full((n_tv, 4), np.nan, dtype=np.float32)
@@ -720,34 +912,50 @@ def train_and_evaluate(
     fold_histories: list[dict[str, list[float]]] = []
     fold_best_metrics: list[dict[str, Any]] = []
 
-    criterion = IntraSplitMultiTaskRankingLoss()
+    criterion = IntraSplitMultiTaskRankingLoss(
+        val_weight=val_weight,
+        top_gamma=top_gamma,
+        listnet_weight=listnet_weight,
+        listnet_tau_y=listnet_tau_y,
+        pinball_weight=pinball_weight,
+        pinball_tau=pinball_tau,
+        legacy_mode=legacy_loss,
+    )
 
     def _to_tensors(
         data_dict: dict[str, Any],
         indices: np.ndarray | None,
         scaler: RobustFeatureScaler,
         ref_y_stats: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
-    ) -> tuple[dict[str, torch.Tensor], dict[int, tuple[np.ndarray, np.ndarray]]]:
+    ) -> tuple[dict[str, torch.Tensor | None], dict[int, tuple[np.ndarray, np.ndarray]]]:
         sl = slice(None) if indices is None else indices
         x_tab = scaler.transform_tabular(data_dict["X_tabular"][sl])
         p3 = scaler.normalize_embedding(data_dict["emb_p3"][sl])
         p4 = scaler.normalize_embedding(data_dict["emb_p4"][sl])
         p5 = scaler.normalize_embedding(data_dict["emb_p5"][sl])
+        hs = (
+            scaler.normalize_embedding(data_dict["emb_hs"][sl])
+            if (has_hs and data_dict["emb_hs"] is not None)
+            else None
+        )
         cls_c = np.nan_to_num(data_dict["class_max_conf"][sl], nan=0.0).astype(np.float32)
         y_raw = data_dict["y_mat"][sl]
         s_ids = data_dict["split_ids"][sl]
 
         if np.all(np.isfinite(y_raw)):
-            y_std, y_stats = standardize_targets_intra_split(y_raw, s_ids, ref_stats=ref_y_stats)
+            y_std, y_stats = standardize_targets_intra_split(
+                y_raw, s_ids, ref_stats=ref_y_stats, use_log=legacy_loss
+            )
         else:
             y_std = np.zeros_like(y_raw, dtype=np.float32)
             y_stats = ref_y_stats or {}
 
-        tensors = {
+        tensors: dict[str, torch.Tensor | None] = {
             "x_tab": torch.from_numpy(x_tab).to(device),
             "p3": torch.from_numpy(p3).to(device),
             "p4": torch.from_numpy(p4).to(device),
             "p5": torch.from_numpy(p5).to(device),
+            "hs": torch.from_numpy(hs).to(device) if hs is not None else None,
             "cls": torch.from_numpy(cls_c).to(device),
             "y_raw": torch.from_numpy(y_raw).to(device),
             "y_std": torch.from_numpy(y_std).to(device),
@@ -755,20 +963,62 @@ def train_and_evaluate(
         }
         return tensors, y_stats
 
+    def _forward_model(
+        net: YOLOLossPredictorNet,
+        t_dict: dict[str, torch.Tensor | None],
+        b_idx: torch.Tensor | None = None,
+        x_override: torch.Tensor | None = None,
+        add_emb_noise: float = 0.0,
+    ) -> torch.Tensor:
+        if b_idx is None:
+            x_in = x_override if x_override is not None else t_dict["x_tab"]
+            return net(x_in, t_dict["p3"], t_dict["p4"], t_dict["p5"], t_dict["cls"], t_dict["hs"])
+        x_in = x_override if x_override is not None else t_dict["x_tab"][b_idx]
+        p3_in = t_dict["p3"][b_idx]
+        p4_in = t_dict["p4"][b_idx]
+        p5_in = t_dict["p5"][b_idx]
+        cls_in = t_dict["cls"][b_idx]
+        hs_in = t_dict["hs"][b_idx] if t_dict["hs"] is not None else None
+        if add_emb_noise > 0.0:
+            p3_in = p3_in + torch.randn_like(p3_in) * add_emb_noise
+            p4_in = p4_in + torch.randn_like(p4_in) * add_emb_noise
+            p5_in = p5_in + torch.randn_like(p5_in) * add_emb_noise
+            if hs_in is not None:
+                hs_in = hs_in + torch.randn_like(hs_in) * add_emb_noise
+        return net(x_in, p3_in, p4_in, p5_in, cls_in, hs_in)
+
+    warmup_epochs = min(15, max(1, epochs // 15))
+
+    def _lr_lambda(ep: int) -> float:
+        if ep < warmup_epochs:
+            return float(ep + 1) / float(warmup_epochs)
+        progress = float(ep - warmup_epochs) / float(max(1, epochs - warmup_epochs))
+        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
     for fold_idx, (tr_idx, va_idx) in enumerate(folds, start=1):
         print(f"\n--- Fold {fold_idx}/{len(folds)} (train={len(tr_idx)}, val={len(va_idx)}) ---")
         torch.manual_seed(seed + fold_idx)
 
-        scaler = RobustFeatureScaler().fit(tv["X_tabular"][tr_idx])
+        scaler = RobustFeatureScaler(use_asinh=not legacy_loss).fit(tv["X_tabular"][tr_idx])
         tr_t, tr_y_stats = _to_tensors(tv, tr_idx, scaler, ref_y_stats=None)
         va_t, _ = _to_tensors(tv, va_idx, scaler, ref_y_stats=tr_y_stats)
         te_t, _ = _to_tensors(te, None, scaler, ref_y_stats=tr_y_stats) if te is not None else (None, {})
 
         model = YOLOLossPredictorNet(
-            d_tab=d_tab, d_p3=d_p3, d_p4=d_p4, d_p5=d_p5, d_cls=d_cls, dropout=dropout
+            d_tab=d_tab,
+            d_p3=d_p3,
+            d_p4=d_p4,
+            d_p5=d_p5,
+            d_cls=d_cls,
+            d_hs=d_hs,
+            hidden_tab=hidden_tab,
+            hidden_neck=hidden_neck,
+            hidden_cls=hidden_cls,
+            hidden_hs=hidden_hs,
+            dropout=dropout,
         ).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=lr * 0.05)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
         history: dict[str, list[float]] = {
             "loss_train": [],
@@ -776,10 +1026,14 @@ def train_and_evaluate(
             "spearman_train": [],
             "spearman_val": [],
             "spearman_yolo_val": [],
+            "ndcg_yolo_val": [],
             "spearman_test": [],
         }
 
+        best_select_score = -1e9
         best_val_rho = -2.0
+        best_yolo_val_rho = float("nan")
+        best_val_ndcg = float("nan")
         best_epoch = 0
         best_state: dict[str, torch.Tensor] | None = None
         va_y_total_np = tv["y_mat"][va_idx, 0]
@@ -787,24 +1041,49 @@ def train_and_evaluate(
         tr_y_total_np = tv["y_mat"][tr_idx, 0]
         te_y_total_np = te["y_mat"][:, 0] if (te is not None and has_test_labels) else None
 
+        tr_split_np = tv["split_ids"][tr_idx]
+        tr_pos_train = np.where(tr_split_np == 0)[0]
+        tr_pos_val = np.where(tr_split_np == 1)[0]
+        use_stratified_batches = (not legacy_loss) and (len(tr_pos_val) >= 4) and (len(tr_pos_train) >= 4)
+
         n_tr = len(tr_idx)
         rng_fold = np.random.default_rng(seed + fold_idx * 101)
 
         for epoch in range(1, epochs + 1):
             model.train()
-            perm = rng_fold.permutation(n_tr)
             epoch_losses: list[float] = []
 
-            for start in range(0, n_tr, batch_size):
-                b_idx = torch.from_numpy(perm[start : start + batch_size]).to(device)
-                if len(b_idx) < 4:
-                    continue
+            if use_stratified_batches:
+                # Guarantee unseen-val samples inside every mini-batch for clean val-vs-val top-heavy gradients
+                perm_tr = rng_fold.permutation(tr_pos_train)
+                tr_chunk_sz = max(16, batch_size - min(32, len(tr_pos_val)))
+                n_chunks = max(1, (len(perm_tr) + tr_chunk_sz - 1) // tr_chunk_sz)
+                batch_arrays: list[np.ndarray] = []
+                for ch in np.array_split(perm_tr, n_chunks):
+                    v_sub = (
+                        tr_pos_val
+                        if len(tr_pos_val) <= 32
+                        else rng_fold.choice(tr_pos_val, size=32, replace=False)
+                    )
+                    batch_arrays.append(np.concatenate([ch, v_sub]))
+            else:
+                perm = rng_fold.permutation(n_tr)
+                batch_arrays = [
+                    perm[s : s + batch_size]
+                    for s in range(0, n_tr, batch_size)
+                    if len(perm[s : s + batch_size]) >= 4
+                ]
+
+            for b_np in batch_arrays:
+                b_idx = torch.from_numpy(b_np).to(device)
                 x_b = tr_t["x_tab"][b_idx]
                 if input_noise_std > 0.0:
                     x_b = x_b + torch.randn_like(x_b) * input_noise_std
 
                 optimizer.zero_grad(set_to_none=True)
-                preds = model(x_b, tr_t["p3"][b_idx], tr_t["p4"][b_idx], tr_t["p5"][b_idx], tr_t["cls"][b_idx])
+                preds = _forward_model(
+                    model, tr_t, b_idx=b_idx, x_override=x_b, add_emb_noise=emb_noise_std
+                )
                 loss = criterion(preds, tr_t["y_raw"][b_idx], tr_t["y_std"][b_idx], tr_t["split_ids"][b_idx])
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
@@ -813,11 +1092,11 @@ def train_and_evaluate(
 
             scheduler.step()
 
-            # Evaluation at every epoch -> exact Spearman rho
+            # Evaluation at every epoch -> exact Spearman rho + Top-K NDCG on unseen val
             model.eval()
             with torch.no_grad():
-                p_tr = model(tr_t["x_tab"], tr_t["p3"], tr_t["p4"], tr_t["p5"], tr_t["cls"])
-                p_va = model(va_t["x_tab"], va_t["p3"], va_t["p4"], va_t["p5"], va_t["cls"])
+                p_tr = _forward_model(model, tr_t)
+                p_va = _forward_model(model, va_t)
                 val_loss = float(criterion(p_va, va_t["y_raw"], va_t["y_std"], va_t["split_ids"]).item())
 
                 p_tr_np = p_tr[:, 0].cpu().numpy()
@@ -825,14 +1104,15 @@ def train_and_evaluate(
 
                 rho_tr = spearmanr_score(tr_y_total_np, p_tr_np)
                 rho_va = spearmanr_score(va_y_total_np, p_va_np)
-                rho_yv = (
-                    spearmanr_score(va_y_total_np[va_is_yolo_val], p_va_np[va_is_yolo_val])
-                    if int(np.sum(va_is_yolo_val)) >= 3
-                    else float("nan")
-                )
+                if int(np.sum(va_is_yolo_val)) >= 3:
+                    rho_yv = spearmanr_score(va_y_total_np[va_is_yolo_val], p_va_np[va_is_yolo_val])
+                    ndcg_yv = ndcg_at_frac(va_y_total_np[va_is_yolo_val], p_va_np[va_is_yolo_val], frac=0.25)
+                else:
+                    rho_yv = float("nan")
+                    ndcg_yv = float("nan")
 
                 if te_t is not None and te_y_total_np is not None:
-                    p_te = model(te_t["x_tab"], te_t["p3"], te_t["p4"], te_t["p5"], te_t["cls"])
+                    p_te = _forward_model(model, te_t)
                     rho_te = spearmanr_score(te_y_total_np, p_te[:, 0].cpu().numpy())
                 else:
                     rho_te = float("nan")
@@ -843,38 +1123,77 @@ def train_and_evaluate(
             history["spearman_train"].append(rho_tr)
             history["spearman_val"].append(rho_va)
             history["spearman_yolo_val"].append(rho_yv)
+            history["ndcg_yolo_val"].append(ndcg_yv)
             history["spearman_test"].append(rho_te)
 
-            if not math.isnan(rho_va) and rho_va > best_val_rho:
+            # Prioritize unseen-val Top-K NDCG (60% total NDCG weight) with Spearman stability to prevent small-val lucky spikes
+            ndcg_all = ndcg_at_frac(va_y_total_np, p_va_np, frac=0.20)
+            if legacy_loss:
+                select_score = rho_va
+            elif int(np.sum(va_is_yolo_val)) >= 5 and math.isfinite(ndcg_yv) and math.isfinite(rho_yv):
+                sc_all = 0.50 * ndcg_all + 0.50 * rho_va
+                select_score = 0.50 * ndcg_yv + 0.30 * rho_yv + 0.20 * sc_all
+            else:
+                select_score = 0.60 * ndcg_all + 0.40 * rho_va
+
+            is_best = False
+            if math.isfinite(select_score) and select_score > best_select_score:
+                best_select_score = select_score
                 best_val_rho = rho_va
+                best_yolo_val_rho = rho_yv
+                best_val_ndcg = ndcg_yv if math.isfinite(ndcg_yv) else ndcg_all
                 best_epoch = epoch
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                is_best = True
 
-            te_str = f" | spearman_test={rho_te:+.4f}" if not math.isnan(rho_te) else ""
-            yv_str = f" (yolo_val={rho_yv:+.4f})" if not math.isnan(rho_yv) else ""
-            print(
-                f"  Epoch {epoch:03d}/{epochs:03d} | loss_tr={mean_tr_loss:.4f} "
-                f"| loss_va={val_loss:.4f} | spearman_tr={rho_tr:+.4f} "
-                f"| spearman_va={rho_va:+.4f}{yv_str}{te_str}"
-            )
+            # Print every best checkpoint improvement plus periodic progress lines
+            log_stride = 10 if epochs > 150 else 1
+            if is_best or epoch == 1 or epoch == epochs or (epoch % log_stride == 0):
+                te_str = f" | spearman_test={rho_te:+.4f}" if not math.isnan(rho_te) else ""
+                yv_str = (
+                    f" (val_rho={rho_yv:+.4f}, ndcg={ndcg_yv:.3f})"
+                    if not math.isnan(rho_yv)
+                    else f" (ndcg={ndcg_all:.3f})"
+                )
+                best_tag = "  *BEST*" if is_best else ""
+                print(
+                    f"  Epoch {epoch:03d}/{epochs:03d} | loss_tr={mean_tr_loss:.4f} "
+                    f"| loss_va={val_loss:.4f} | spearman_tr={rho_tr:+.4f} "
+                    f"| spearman_va={rho_va:+.4f}{yv_str}{te_str}{best_tag}"
+                )
 
         assert best_state is not None
         model.load_state_dict(best_state)
         model.eval()
+        yv_best_str = f" | val_rho={best_yolo_val_rho:+.4f}" if math.isfinite(best_yolo_val_rho) else ""
+        print(
+            f"  => [Fold {fold_idx}/{len(folds)}] Reloaded BEST checkpoint @ epoch {best_epoch:03d}/{epochs:03d} "
+            f"| val_ndcg={best_val_ndcg:.4f}{yv_best_str} | all_rho={best_val_rho:+.4f} "
+            f"| select_score={best_select_score:.4f}"
+        )
         torch.save(
             {
                 "fold": fold_idx,
                 "best_epoch": best_epoch,
+                "best_val_ndcg": best_val_ndcg,
+                "best_yolo_val_spearman": best_yolo_val_rho,
                 "best_val_spearman": best_val_rho,
+                "best_select_score": best_select_score,
                 "model_state_dict": best_state,
                 "scaler_mean": scaler.mean_,
                 "scaler_std": scaler.std_,
+                "scaler_use_asinh": scaler.use_asinh,
                 "arch": {
                     "d_tab": d_tab,
                     "d_p3": d_p3,
                     "d_p4": d_p4,
                     "d_p5": d_p5,
                     "d_cls": d_cls,
+                    "d_hs": d_hs,
+                    "hidden_tab": hidden_tab,
+                    "hidden_neck": hidden_neck,
+                    "hidden_cls": hidden_cls,
+                    "hidden_hs": hidden_hs,
                     "dropout": dropout,
                 },
             },
@@ -882,10 +1201,10 @@ def train_and_evaluate(
         )
 
         with torch.no_grad():
-            oof_fold = model(va_t["x_tab"], va_t["p3"], va_t["p4"], va_t["p5"], va_t["cls"]).cpu().numpy()
+            oof_fold = _forward_model(model, va_t).cpu().numpy()
             oof_preds[va_idx] = oof_fold
             if te_t is not None:
-                te_pred = model(te_t["x_tab"], te_t["p3"], te_t["p4"], te_t["p5"], te_t["cls"]).cpu().numpy()
+                te_pred = _forward_model(model, te_t).cpu().numpy()
                 test_fold_preds.append(te_pred)
 
         fold_histories.append(history)
@@ -893,7 +1212,10 @@ def train_and_evaluate(
             {
                 "fold": fold_idx,
                 "best_epoch": best_epoch,
+                "best_val_ndcg": best_val_ndcg,
+                "best_yolo_val_spearman": best_yolo_val_rho,
                 "best_val_spearman": best_val_rho,
+                "best_select_score": best_select_score,
             }
         )
 
@@ -907,6 +1229,11 @@ def train_and_evaluate(
     yolo_val_mask = valid_oof & (tv["split_ids"] == 1)
     oof_rho_yolo_val = (
         spearmanr_score(tv["y_mat"][yolo_val_mask, 0], oof_preds[yolo_val_mask, 0])
+        if int(np.sum(yolo_val_mask)) >= 3
+        else float("nan")
+    )
+    oof_ndcg_yolo_val = (
+        ndcg_at_frac(tv["y_mat"][yolo_val_mask, 0], oof_preds[yolo_val_mask, 0], frac=0.20)
         if int(np.sum(yolo_val_mask)) >= 3
         else float("nan")
     )
@@ -926,7 +1253,7 @@ def train_and_evaluate(
             y_true=tv["y_mat"][yolo_val_mask, 0],
             y_pred=oof_preds[yolo_val_mask, 0],
             out_path=out_dir / "moving_average_sorted_yolo_val.png",
-            title_prefix="YOLO Val (images non vues)",
+            title_prefix="RF-DETR Val (images non vues)",
             window=min(ma_window, 15) if ma_window else max(5, int(np.sum(yolo_val_mask)) // 6),
         )
 
@@ -997,17 +1324,33 @@ def train_and_evaluate(
             "predictions_csv": str(csv_out.resolve()),
         }
         if has_test_labels:
-            te_rho_total = spearmanr_score(te["y_mat"][:, 0], te_mean[:, 0])
+            yt_te = te["y_mat"][:, 0]
+            yp_te = te_mean[:, 0]
+            te_rho_total = spearmanr_score(yt_te, yp_te)
             te_rho_box = spearmanr_score(te["y_mat"][:, 1], te_mean[:, 1])
             te_rho_cls = spearmanr_score(te["y_mat"][:, 2], te_mean[:, 2])
             te_rho_dfl = spearmanr_score(te["y_mat"][:, 3], te_mean[:, 3])
-            te_pearson_total = pearsonr_numpy(te["y_mat"][:, 0], te_mean[:, 0])
-            te_kendall_total = kendalltau_b_numpy(te["y_mat"][:, 0], te_mean[:, 0])
-            te_top10 = top_k_capture_metrics(te["y_mat"][:, 0], te_mean[:, 0], frac=0.10)
-            te_top20 = top_k_capture_metrics(te["y_mat"][:, 0], te_mean[:, 0], frac=0.20)
+            te_pearson_total = pearsonr_numpy(yt_te, yp_te)
+            te_kendall_total = kendalltau_b_numpy(yt_te, yp_te)
+            te_ndcg20 = ndcg_at_frac(yt_te, yp_te, frac=0.20)
+            te_top5 = top_k_capture_metrics(yt_te, yp_te, frac=0.05)
+            te_top10 = top_k_capture_metrics(yt_te, yp_te, frac=0.10)
+            te_top20 = top_k_capture_metrics(yt_te, yp_te, frac=0.20)
+            te_img_prec = te.get("img_precision_at_025")
+            te_img_f1 = te.get("img_f1_at_025")
+            top_n_stats = {
+                k_n: top_n_capture_metrics(
+                    yt_te, yp_te, k=k_n, img_precision=te_img_prec, img_f1=te_img_f1
+                )
+                for k_n in (50, 100, 200, 500)
+            }
+            k100 = min(100, len(yt_te))
+            ord_p_te = np.argsort(-yp_te)
+            t95_thr = float(np.quantile(yt_te, 0.95))
+            top100_in_true_top5 = float(np.mean(yt_te[ord_p_te[:k100]] >= t95_thr))
             ma_te_stats = plot_moving_average_sorted(
-                y_true=te["y_mat"][:, 0],
-                y_pred=te_mean[:, 0],
+                y_true=yt_te,
+                y_pred=yp_te,
                 out_path=out_dir / "moving_average_sorted_test.png",
                 title_prefix="Test Pool (ensemble)",
                 window=ma_window,
@@ -1020,6 +1363,15 @@ def train_and_evaluate(
                     "spearman_dfl": te_rho_dfl,
                     "pearson_total": te_pearson_total,
                     "kendall_total": te_kendall_total,
+                    "ndcg20_total": te_ndcg20,
+                    "top50": top_n_stats[50],
+                    "top100": top_n_stats[100],
+                    "top200": top_n_stats[200],
+                    "top500": top_n_stats[500],
+                    "top100_mean_true_loss": top_n_stats[100]["mean_loss"],
+                    "top100_oracle_capture_ratio": top_n_stats[100]["oracle_ratio"],
+                    "top100_in_true_top5_rate": top100_in_true_top5,
+                    "top5_oracle_capture_ratio": te_top5["oracle_capture_ratio"],
                     "top10_lift": te_top10["lift_vs_random"],
                     "top10_oracle_capture_ratio": te_top10["oracle_capture_ratio"],
                     "top20_oracle_capture_ratio": te_top20["oracle_capture_ratio"],
@@ -1033,12 +1385,14 @@ def train_and_evaluate(
         "out_dir": str(out_dir.resolve()),
         "n_folds": len(folds),
         "epochs": epochs,
+        "objective": loss_desc,
         "oof_spearman": {
             "total": oof_rho_total,
             "box": oof_rho_box,
             "cls": oof_rho_cls,
             "dfl": oof_rho_dfl,
             "yolo_val_only": oof_rho_yolo_val,
+            "yolo_val_ndcg20": oof_ndcg_yolo_val,
         },
         "oof_moving_average_stats": ma_oof_stats,
         "fold_best_metrics": fold_best_metrics,
@@ -1052,10 +1406,10 @@ def train_and_evaluate(
     print("\n=== Loss Predictor Summary ===")
     print(
         f"OOF Spearman ρ (train+val): total={oof_rho_total:.4f} "
-        f"(box={oof_rho_box:.4f}, cls={oof_rho_cls:.4f}, dfl={oof_rho_dfl:.4f})"
+        f"(box={oof_rho_box:.4f}, cls={oof_rho_cls:.4f}, giou={oof_rho_dfl:.4f})"
     )
     if not math.isnan(oof_rho_yolo_val):
-        print(f"OOF Spearman ρ (YOLO val):  {oof_rho_yolo_val:.4f}")
+        print(f"OOF Unseen Val:             Spearman ρ={oof_rho_yolo_val:.4f} | NDCG@20%={oof_ndcg_yolo_val:.4f}")
     if test_summary:
         print(f"Test predictions NPZ:       {test_summary['predictions_npz']}")
         print(f"Test predictions CSV:       {test_summary['predictions_csv']}")
@@ -1064,15 +1418,31 @@ def train_and_evaluate(
                 f"Test Ensemble Spearman ρ:   total={test_summary['spearman_total']:.4f} "
                 f"(box={test_summary['spearman_box']:.4f}, "
                 f"cls={test_summary['spearman_cls']:.4f}, "
-                f"dfl={test_summary['spearman_dfl']:.4f})"
+                f"giou={test_summary['spearman_dfl']:.4f})"
             )
             print(
                 f"Test Ensemble Rank/Gain:    Pearson r={test_summary['pearson_total']:.4f} | "
                 f"Kendall τ={test_summary['kendall_total']:.4f} | "
-                f"Top-10% lift={test_summary['top10_lift']:.2f}x "
-                f"(Oracle eff: Top-10%={test_summary['top10_oracle_capture_ratio']*100:.1f}%, "
-                f"Top-20%={test_summary['top20_oracle_capture_ratio']*100:.1f}%)"
+                f"NDCG@20%={test_summary['ndcg20_total']:.4f}"
             )
+            print(
+                f"Test Upper-Tail Capture:    Top-5%={test_summary['top5_oracle_capture_ratio']*100:.1f}% | "
+                f"Top-10%={test_summary['top10_oracle_capture_ratio']*100:.1f}% (lift={test_summary['top10_lift']:.2f}x) | "
+                f"Top-20%={test_summary['top20_oracle_capture_ratio']*100:.1f}%"
+            )
+            print("Test Top-N Worst Selection:")
+            for k_n in (50, 100, 200, 500):
+                st = test_summary[f"top{k_n}"]
+                det_str = (
+                    f" | det_P={st['det_precision']:.3f}, det_F1={st['det_f1']:.3f}"
+                    if math.isfinite(st["det_precision"])
+                    else ""
+                )
+                print(
+                    f"  Top-{k_n:<3d}: mean_loss={st['mean_loss']:.3f} (oracle={st['oracle_mean_loss']:.3f}, "
+                    f"eff={st['oracle_ratio']*100:.1f}%, lift={st['lift_vs_random']:.2f}x) | "
+                    f"P@{k_n}={st['precision_at_k']*100:.1f}% | in_true_top10%={st['in_true_top10pct']*100:.1f}%{det_str}"
+                )
     print(f"Plots saved in:             {out_dir.resolve()}")
 
     if not disable_metrics_csv:
@@ -1083,8 +1453,13 @@ def train_and_evaluate(
             "predictor_oof_spearman_cls": oof_rho_cls,
             "predictor_oof_spearman_dfl": oof_rho_dfl,
             "predictor_oof_spearman_yolo_val": oof_rho_yolo_val,
+            "predictor_oof_ndcg20_yolo_val": oof_ndcg_yolo_val,
         }
         if test_summary and "spearman_total" in test_summary:
+            t50 = test_summary["top50"]
+            t100 = test_summary["top100"]
+            t200 = test_summary["top200"]
+            t500 = test_summary["top500"]
             predictor_row.update(
                 {
                     "predictor_test_spearman_total": test_summary["spearman_total"],
@@ -1093,9 +1468,32 @@ def train_and_evaluate(
                     "predictor_test_spearman_dfl": test_summary["spearman_dfl"],
                     "predictor_test_pearson_total": test_summary["pearson_total"],
                     "predictor_test_kendall_total": test_summary["kendall_total"],
+                    "predictor_test_ndcg20": test_summary["ndcg20_total"],
                     "predictor_test_top10_lift": test_summary["top10_lift"],
                     "predictor_test_top10_oracle_ratio": test_summary["top10_oracle_capture_ratio"],
                     "predictor_test_top20_oracle_ratio": test_summary["top20_oracle_capture_ratio"],
+                    "predictor_test_top50_mean_loss": t50["mean_loss"],
+                    "predictor_test_top100_mean_loss": t100["mean_loss"],
+                    "predictor_test_top200_mean_loss": t200["mean_loss"],
+                    "predictor_test_top500_mean_loss": t500["mean_loss"],
+                    "predictor_test_top50_precision": t50["precision_at_k"],
+                    "predictor_test_top100_precision": t100["precision_at_k"],
+                    "predictor_test_top200_precision": t200["precision_at_k"],
+                    "predictor_test_top500_precision": t500["precision_at_k"],
+                    "predictor_test_top50_in_top10pct": t50["in_true_top10pct"],
+                    "predictor_test_top100_in_top10pct": t100["in_true_top10pct"],
+                    "predictor_test_top200_in_top10pct": t200["in_true_top10pct"],
+                    "predictor_test_top500_in_top10pct": t500["in_true_top10pct"],
+                    "predictor_test_top50_oracle_ratio": t50["oracle_ratio"],
+                    "predictor_test_top100_oracle_ratio": t100["oracle_ratio"],
+                    "predictor_test_top200_oracle_ratio": t200["oracle_ratio"],
+                    "predictor_test_top500_oracle_ratio": t500["oracle_ratio"],
+                    "predictor_test_top100_det_precision": t100["det_precision"],
+                    "predictor_test_top200_det_precision": t200["det_precision"],
+                    "predictor_test_top500_det_precision": t500["det_precision"],
+                    "predictor_test_top100_det_f1": t100["det_f1"],
+                    "predictor_test_top200_det_f1": t200["det_f1"],
+                    "predictor_test_top500_det_f1": t500["det_f1"],
                 }
             )
 
@@ -1121,7 +1519,7 @@ def train_and_evaluate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train Deep Learning RF-DETR Loss Predictor on train+val .npz with Spearman logging & moving-average plots."
+        description="Train Deep Learning RF-DETR Loss Predictor with Top-Heavy Ranking + ListNet + Asymmetric Pinball loss."
     )
     parser.add_argument(
         "--trainval-npz",
@@ -1141,12 +1539,23 @@ def main() -> None:
         default=Path("runs/rf_detr/loss_predictor"),
         help="Directory for checkpoints, metrics JSON, predictions, and plots (default: runs/rf_detr/loss_predictor)",
     )
-    parser.add_argument("--epochs", type=int, default=120, help="Training epochs per fold (default: 120)")
+    parser.add_argument("--epochs", type=int, default=500, help="Training epochs per fold (default: 500)")
     parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size (default: 64)")
-    parser.add_argument("--lr", type=float, default=1e-3, help="AdamW learning rate (default: 1e-3)")
-    parser.add_argument("--weight-decay", type=float, default=1e-2, help="AdamW weight decay (default: 1e-2)")
-    parser.add_argument("--dropout", type=float, default=0.30, help="Dropout probability (default: 0.30)")
+    parser.add_argument("--lr", type=float, default=1e-4, help="AdamW learning rate (default: 1e-4)")
+    parser.add_argument("--weight-decay", type=float, default=5e-2, help="AdamW weight decay (default: 5e-2)")
+    parser.add_argument("--dropout", type=float, default=0.45, help="Dropout probability (default: 0.45)")
+    parser.add_argument("--hidden-tab", type=int, default=192, help="Tabular & fusion hidden width (default: 192)")
+    parser.add_argument("--hidden-neck", type=int, default=64, help="Neck P3/P4/P5 attention encoder width (default: 64)")
+    parser.add_argument("--hidden-cls", type=int, default=32, help="Class confidence encoder width (default: 32)")
+    parser.add_argument("--hidden-hs", type=int, default=64, help="Decoder hs embedding encoder width (default: 64)")
     parser.add_argument("--n-folds", type=int, default=5, help="Stratified K-folds on train+val (default: 5; use 1 for train->val)")
+    parser.add_argument("--val-weight", type=float, default=0.70, help="Gradient weight on unseen val split vs train split (default: 0.70)")
+    parser.add_argument("--top-gamma", type=float, default=3.0, help="Upper-tail rank focus exponent in pairwise ranking (default: 3.0)")
+    parser.add_argument("--listnet-weight", type=float, default=0.50, help="Weight on upper-tail ListNet cross-entropy (default: 0.50)")
+    parser.add_argument("--listnet-tau", type=float, default=0.60, help="ListNet target softmax temperature; lower focuses sharper on top-K (default: 0.60)")
+    parser.add_argument("--pinball-weight", type=float, default=0.25, help="Weight on asymmetric upper-tail Pinball regression loss (default: 0.25)")
+    parser.add_argument("--pinball-tau", type=float, default=0.85, help="Asymmetric Pinball quantile (default: 0.85)")
+    parser.add_argument("--legacy-loss", action="store_true", help="Revert to legacy symmetric RankNet + log1p Huber loss")
     parser.add_argument("--ma-window", type=int, default=None, help="Sliding moving average window size (default: auto)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument("--device", type=str, default="", help="Device, e.g. '0' or 'cpu' (default: auto)")
@@ -1172,12 +1581,23 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
         dropout=args.dropout,
+        hidden_tab=args.hidden_tab,
+        hidden_neck=args.hidden_neck,
+        hidden_cls=args.hidden_cls,
+        hidden_hs=args.hidden_hs,
         n_folds=args.n_folds,
         seed=args.seed,
         ma_window=args.ma_window,
         device_str=args.device,
         metrics_csv=args.metrics_csv,
         disable_metrics_csv=args.no_metrics_csv,
+        val_weight=args.val_weight,
+        top_gamma=args.top_gamma,
+        listnet_weight=args.listnet_weight,
+        listnet_tau_y=args.listnet_tau,
+        pinball_weight=args.pinball_weight,
+        pinball_tau=args.pinball_tau,
+        legacy_loss=args.legacy_loss,
     )
 
 

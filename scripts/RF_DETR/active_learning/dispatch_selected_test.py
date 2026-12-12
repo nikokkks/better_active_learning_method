@@ -43,18 +43,22 @@ EPS = 1e-8
 def load_predictions(
     pred_path: Path,
     score_col: str = "pred_loss_total",
+    ucb_kappa: float = 0.0,
 ) -> tuple[list[str], np.ndarray, np.ndarray]:
     """Load (image_ids, pred_scores, true_scores) from .npz or .csv predictions file."""
     if not pred_path.is_file():
         raise FileNotFoundError(f"Predictions file not found: {pred_path}")
 
     suffix = pred_path.suffix.lower()
+    std_col = f"{score_col}_std"
     if suffix == ".npz":
         d = np.load(pred_path, allow_pickle=False)
         if score_col not in d:
             raise KeyError(f"Key '{score_col}' not found in {pred_path}. Available: {list(d.keys())}")
         image_ids = [str(x) for x in d["image_ids"].tolist()]
         pred_scores = d[score_col].astype(np.float64)
+        if ucb_kappa != 0.0 and std_col in d:
+            pred_scores = pred_scores + float(ucb_kappa) * d[std_col].astype(np.float64)
         true_col = score_col.replace("pred_", "y_") + "_true"
         if true_col in d:
             true_scores = d[true_col].astype(np.float64)
@@ -75,9 +79,13 @@ def load_predictions(
                 raise KeyError(
                     f"Column '{score_col}' not found in {pred_path}. Available: {reader.fieldnames}"
                 )
+            has_std = std_col in reader.fieldnames
             for row in reader:
                 image_ids.append(row["image_id"].strip())
-                pred_list.append(float(row[score_col]))
+                sc_val = float(row[score_col])
+                if ucb_kappa != 0.0 and has_std and row.get(std_col, "").strip():
+                    sc_val += float(ucb_kappa) * float(row[std_col])
+                pred_list.append(sc_val)
                 raw_t = row.get(true_col, "").strip()
                 true_list.append(float(raw_t) if raw_t else float("nan"))
         return image_ids, np.array(pred_list, dtype=np.float64), np.array(true_list, dtype=np.float64)
@@ -262,6 +270,7 @@ def dispatch_selected_test(
     seed: int = 42,
     test_features_npz: Path | None = None,
     hybrid_pool_mult: int = 4,
+    ucb_kappa: float = 0.0,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if n_train is not None or n_val is not None:
@@ -276,7 +285,9 @@ def dispatch_selected_test(
         n_val = int(round(n_select * val_ratio))
         n_train = n_select - n_val
 
-    all_ids, all_pred, all_true = load_predictions(predictions_path, score_col=score_col)
+    all_ids, all_pred, all_true = load_predictions(
+        predictions_path, score_col=score_col, ucb_kappa=ucb_kappa
+    )
 
     test_img_dir = data_dir / "test" / "images"
     test_lbl_dir = data_dir / "test" / "labels"
@@ -334,7 +345,8 @@ def dispatch_selected_test(
     sel_true_mean = float(np.mean(selected_true)) if has_true else None
     pool_true_mean = float(np.mean(avail_true)) if has_true else None
 
-    print(f"[dispatch] Strategy={strategy} | split_mode={split_mode} | score={score_col} | dry_run={dry_run}")
+    ucb_tag = f" | ucb_kappa={ucb_kappa:.2f}" if ucb_kappa != 0.0 else ""
+    print(f"[dispatch] Strategy={strategy} | split_mode={split_mode} | score={score_col}{ucb_tag} | dry_run={dry_run}")
     print(f"[dispatch] Available in test: {len(avail_ids)} -> selecting {n_select} ({n_train} train, {n_val} val)")
     print(
         f"[dispatch] Mean predicted loss: selected={float(np.mean(selected_pred)):.4f} "
@@ -495,6 +507,12 @@ def main() -> None:
         default=4,
         help="Candidate pool multiplier for hybrid strategy before k-Center diversity (default: 4)",
     )
+    parser.add_argument(
+        "--ucb-kappa",
+        type=float,
+        default=0.0,
+        help="Optional UCB exploration bonus: rank by pred_score + kappa * pred_score_std (default: 0.0; try 0.5)",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument(
         "--dry-run",
@@ -516,6 +534,7 @@ def main() -> None:
         seed=args.seed,
         test_features_npz=args.test_features_npz,
         hybrid_pool_mult=args.hybrid_pool_mult,
+        ucb_kappa=args.ucb_kappa,
         dry_run=args.dry_run,
     )
 

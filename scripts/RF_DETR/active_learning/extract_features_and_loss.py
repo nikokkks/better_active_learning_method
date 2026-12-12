@@ -353,6 +353,45 @@ def compute_neck_features(
     return features, embeddings
 
 
+def _dino_roi_pool(dino_map: np.ndarray, box_xyxy: np.ndarray, imgsz: int) -> np.ndarray:
+    """Mean-pool [C, H, W] DINOv2 feature map inside a single pixel box [x1, y1, x2, y2]."""
+    ch, hh, ww = dino_map.shape
+    x1 = int(np.clip(math.floor(float(box_xyxy[0]) / imgsz * ww), 0, ww - 1))
+    y1 = int(np.clip(math.floor(float(box_xyxy[1]) / imgsz * hh), 0, hh - 1))
+    x2 = int(np.clip(math.ceil(float(box_xyxy[2]) / imgsz * ww), x1 + 1, ww))
+    y2 = int(np.clip(math.ceil(float(box_xyxy[3]) / imgsz * hh), y1 + 1, hh))
+    patch = dino_map[:, y1:y2, x1:x2]
+    if patch.size == 0:
+        return np.mean(dino_map.reshape(ch, -1), axis=1).astype(np.float32)
+    return np.mean(patch.reshape(ch, -1), axis=1).astype(np.float32)
+
+
+def _largest_connected_blob_frac(mask: np.ndarray) -> float:
+    """Return area fraction of the largest 4-connected True component in a small 2D bool mask."""
+    hh, ww = mask.shape
+    if not np.any(mask):
+        return 0.0
+    visited = np.zeros_like(mask, dtype=bool)
+    max_sz = 0
+    ys, xs = np.where(mask)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        sz = 0
+        while stack:
+            cy, cx = stack.pop()
+            sz += 1
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < hh and 0 <= nx < ww and mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if sz > max_sz:
+            max_sz = sz
+    return float(max_sz / max(hh * ww, 1))
+
+
 def _compute_tta_stage_consistency(
     b_xy_o: np.ndarray,
     b_cx_o: np.ndarray,
@@ -367,6 +406,8 @@ def _compute_tta_stage_consistency(
     conf_thresh: float = 0.15,
     match_iou_thresh: float = 0.25,
     include_legacy_iou: bool = False,
+    unflip_x: bool = True,
+    unscale_factor: float | None = None,
 ) -> dict[str, float]:
     """Bipartite Hungarian TTA consistency mirroring RF-DETR's 5*L1 + 2*(1-GIoU) + 2*cls_L1 cost."""
     out: dict[str, float] = {}
@@ -395,20 +436,32 @@ def _compute_tta_stage_consistency(
     )
 
     if len(bf_xy) > 0:
-        x1_old = bf_xy[:, 0].copy()
-        x2_old = bf_xy[:, 2].copy()
-        bf_xy[:, 0] = float(imgsz) - x2_old
-        bf_xy[:, 2] = float(imgsz) - x1_old
-        bf_cx[:, 0] = 1.0 - bf_cx[:, 0]
+        if unflip_x:
+            x1_old = bf_xy[:, 0].copy()
+            x2_old = bf_xy[:, 2].copy()
+            bf_xy[:, 0] = float(imgsz) - x2_old
+            bf_xy[:, 2] = float(imgsz) - x1_old
+            bf_cx[:, 0] = 1.0 - bf_cx[:, 0]
+        if unscale_factor is not None and 0.0 < unscale_factor < 1.0:
+            # Invert centered downscale + zero-pad back into original [0, 1] / [0, imgsz] coordinates
+            pad_px = 0.5 * (1.0 - unscale_factor) * float(imgsz)
+            bf_xy = np.clip((bf_xy - pad_px) / unscale_factor, 0.0, float(imgsz))
+            pad_norm = 0.5 * (1.0 - unscale_factor)
+            bf_cx[:, 0] = np.clip((bf_cx[:, 0] - pad_norm) / unscale_factor, 0.0, 1.0)
+            bf_cx[:, 1] = np.clip((bf_cx[:, 1] - pad_norm) / unscale_factor, 0.0, 1.0)
+            bf_cx[:, 2] = np.clip(bf_cx[:, 2] / unscale_factor, 0.0, 1.0)
+            bf_cx[:, 3] = np.clip(bf_cx[:, 3] / unscale_factor, 0.0, 1.0)
 
     no, nf = len(bo_xy), len(bf_xy)
     if no == 0 and nf == 0:
         out[f"{prefix}_box_l1_cw"] = 0.0
         out[f"{prefix}_giou_instab_cw"] = 0.0
         out[f"{prefix}_hungarian_cost_mean"] = 0.0
+        out[f"{prefix}_hungarian_cost_max"] = 0.0
         out[f"{prefix}_unmatched_prob_sum"] = 0.0
         out[f"{prefix}_unmatched_prob_max"] = 0.0
         out[f"{prefix}_logit_l1_mean"] = 0.0
+        out[f"{prefix}_top1_cls_flip"] = 0.0
         if include_legacy_iou:
             out["tta_loc_instability_mean"] = 0.0
             out["tta_loc_instability_max"] = 0.0
@@ -420,9 +473,11 @@ def _compute_tta_stage_consistency(
         out[f"{prefix}_box_l1_cw"] = 0.5
         out[f"{prefix}_giou_instab_cw"] = 1.0
         out[f"{prefix}_hungarian_cost_mean"] = 4.5
+        out[f"{prefix}_hungarian_cost_max"] = 4.5
         out[f"{prefix}_unmatched_prob_sum"] = float(np.sum(unm))
         out[f"{prefix}_unmatched_prob_max"] = float(np.max(unm))
         out[f"{prefix}_logit_l1_mean"] = 2.0
+        out[f"{prefix}_top1_cls_flip"] = 1.0
         if include_legacy_iou:
             out["tta_loc_instability_mean"] = 1.0
             out["tta_loc_instability_max"] = 1.0
@@ -447,6 +502,16 @@ def _compute_tta_stage_consistency(
     out[f"{prefix}_unmatched_prob_sum"] = float(np.sum(unm))
     out[f"{prefix}_unmatched_prob_max"] = float(np.max(unm)) if unm.size else 0.0
 
+    # Did the highest-confidence object flip its top-1 predicted class (or disappear)?
+    top_o_i = int(np.argmax(sco))
+    match_for_top = np.where(m_r == top_o_i)[0]
+    if match_for_top.size > 0:
+        mc_top = int(m_c[int(match_for_top[0])])
+        top1_flip = float(int(np.argmax(po[top_o_i])) != int(np.argmax(pf[mc_top])))
+    else:
+        top1_flip = 1.0
+    out[f"{prefix}_top1_cls_flip"] = top1_flip
+
     if len(m_r) > 0:
         m_l1 = l1_mat[m_r, m_c]
         m_giou_u = 1.0 - giou_mat[m_r, m_c]
@@ -459,6 +524,7 @@ def _compute_tta_stage_consistency(
         out[f"{prefix}_box_l1_cw"] = weighted_mean(m_l1, m_w)
         out[f"{prefix}_giou_instab_cw"] = weighted_mean(m_giou_u, m_w)
         out[f"{prefix}_hungarian_cost_mean"] = weighted_mean(m_cost, m_w)
+        out[f"{prefix}_hungarian_cost_max"] = float(np.max(m_cost))
         out[f"{prefix}_logit_l1_mean"] = weighted_mean(m_logit_diff, m_w)
         if include_legacy_iou:
             out["tta_loc_instability_mean"] = float(np.mean(m_iou_u))
@@ -468,6 +534,7 @@ def _compute_tta_stage_consistency(
         out[f"{prefix}_box_l1_cw"] = 0.5
         out[f"{prefix}_giou_instab_cw"] = 1.0
         out[f"{prefix}_hungarian_cost_mean"] = 4.5
+        out[f"{prefix}_hungarian_cost_max"] = 4.5
         out[f"{prefix}_logit_l1_mean"] = 2.0
         if include_legacy_iou:
             out["tta_loc_instability_mean"] = 1.0
@@ -495,33 +562,17 @@ def extract_rfdetr_image_features(
     flip_stage_boxes_cxcywh: list[np.ndarray] | None = None,
     flip_stage_probs: list[np.ndarray] | None = None,
     flip_stage_logits: list[np.ndarray] | None = None,
+    scale_stage_boxes_xyxy: list[np.ndarray] | None = None,
+    scale_stage_boxes_cxcywh: list[np.ndarray] | None = None,
+    scale_stage_probs: list[np.ndarray] | None = None,
+    scale_stage_logits: list[np.ndarray] | None = None,
+    scale_tta_factor: float = 0.85,
     emb_p4_orig: np.ndarray | None = None,
     emb_p4_flip: np.ndarray | None = None,
     emb_p5_orig: np.ndarray | None = None,
     emb_p5_flip: np.ndarray | None = None,
-) -> tuple[dict[str, float], np.ndarray, np.ndarray]:
-    """Compute RF-DETR-native tabular features (Families 2-7), class_max_conf, and pooled fg_hs_emb.
-
-    Args:
-        stage_boxes_xyxy:   list of S arrays [Q, 4] px ordered [enc?, aux_0, ..., final]
-        stage_boxes_cxcywh: list of S arrays [Q, 4] normalized in [0, 1]
-        stage_probs:        list of S arrays [Q, nc] sigmoid probabilities
-        stage_logits:       list of S arrays [Q, nc] raw logits
-        hs_layers:          [L, Q, D] decoder hidden states (or None if no decoder)
-        ca_attn_ent:        [L, Q] deformable cross-attention entropy per layer/query
-        ca_offset_norm:     [L, Q] mean deformable sampling offset L2 norm
-        ca_offset_head_std: [L, Q] cross-head std of deformable sampling offsets
-        dino_deep_map:      [C, H, W] deepest DINOv2 encoder spatial map
-        neck_feats:         scalar stats from Family 1
-        img_feats:          intrinsic image complexity stats
-        imgsz:              input square resolution in pixels
-        hs_dim:             decoder hidden dimension D (e.g. 256)
-
-    Returns:
-        features:       dict of RF-DETR-native scalar tabular features
-        class_max_conf: [nc] max predicted confidence per class
-        fg_hs_emb:      [D] confidence-weighted pooled foreground decoder query embedding
-    """
+) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Compute RF-DETR-native tabular features (Families 2-7) + embeddings for Family 8."""
     feats: dict[str, float] = {}
     n_stages = len(stage_probs)
     final_boxes_xyxy = stage_boxes_xyxy[-1]
@@ -896,7 +947,7 @@ def extract_rfdetr_image_features(
             feats[k] = 0.0
 
     # =========================================================================
-    # FAMILY 5: TTA Horizontal-Flip Bipartite Hungarian + L1 + GIoU + Encoder
+    # FAMILY 5: TTA H-Flip + Scale-Jitter Bipartite Hungarian + L1 + GIoU + Encoder
     # =========================================================================
     if (
         flip_stage_boxes_xyxy is not None
@@ -917,6 +968,7 @@ def extract_rfdetr_image_features(
                 imgsz=imgsz,
                 prefix="tta_rf_final",
                 include_legacy_iou=True,
+                unflip_x=True,
             )
         )
         if n_stages >= 2 and len(flip_stage_boxes_xyxy) >= 2:
@@ -933,6 +985,7 @@ def extract_rfdetr_image_features(
                     imgsz=imgsz,
                     prefix="tta_rf_enc",
                     include_legacy_iou=False,
+                    unflip_x=True,
                 )
             )
             feats["tta_rf_all_box_l1"] = (
@@ -960,9 +1013,74 @@ def extract_rfdetr_image_features(
             else 0.0
         )
 
+        # Scale-Jitter TTA (breaks overconfident symmetric errors that survive horizontal flip)
+        if (
+            scale_stage_boxes_xyxy is not None
+            and scale_stage_boxes_cxcywh is not None
+            and scale_stage_probs is not None
+            and scale_stage_logits is not None
+        ):
+            sc_final = _compute_tta_stage_consistency(
+                b_xy_o=final_boxes_xyxy,
+                b_cx_o=final_boxes_cxcywh,
+                p_o=final_probs,
+                l_o=final_logits,
+                b_xy_f=scale_stage_boxes_xyxy[-1],
+                b_cx_f=scale_stage_boxes_cxcywh[-1],
+                p_f=scale_stage_probs[-1],
+                l_f=scale_stage_logits[-1],
+                imgsz=imgsz,
+                prefix="tta_scale_final",
+                include_legacy_iou=False,
+                unflip_x=False,
+                unscale_factor=scale_tta_factor,
+            )
+            feats.update(sc_final)
+            if n_stages >= 2 and len(scale_stage_boxes_xyxy) >= 2:
+                sc_enc = _compute_tta_stage_consistency(
+                    b_xy_o=stage_boxes_xyxy[0],
+                    b_cx_o=stage_boxes_cxcywh[0],
+                    p_o=stage_probs[0],
+                    l_o=stage_logits[0],
+                    b_xy_f=scale_stage_boxes_xyxy[0],
+                    b_cx_f=scale_stage_boxes_cxcywh[0],
+                    p_f=scale_stage_probs[0],
+                    l_f=scale_stage_logits[0],
+                    imgsz=imgsz,
+                    prefix="tta_scale_enc",
+                    include_legacy_iou=False,
+                    unflip_x=False,
+                    unscale_factor=scale_tta_factor,
+                )
+                feats["tta_scale_enc_hungarian_cost_mean"] = sc_enc["tta_scale_enc_hungarian_cost_mean"]
+                feats["tta_scale_enc_box_l1_cw"] = sc_enc["tta_scale_enc_box_l1_cw"]
+                feats["tta_scale_all_hungarian_cost"] = (
+                    sc_final["tta_scale_final_hungarian_cost_mean"]
+                    + sc_enc["tta_scale_enc_hungarian_cost_mean"]
+                )
+            else:
+                feats["tta_scale_enc_hungarian_cost_mean"] = sc_final["tta_scale_final_hungarian_cost_mean"]
+                feats["tta_scale_enc_box_l1_cw"] = sc_final["tta_scale_final_box_l1_cw"]
+                feats["tta_scale_all_hungarian_cost"] = sc_final["tta_scale_final_hungarian_cost_mean"]
+
+            # Joint flip+scale upper-tail interaction weighted by 1/soft_obj (SetCriterion normalization!)
+            feats["tta_combined_hungarian_x_inv_obj"] = (
+                (feats["tta_rf_all_hungarian_cost"] + feats["tta_scale_all_hungarian_cost"])
+                / n_obj_est
+            )
+        else:
+            feats["tta_combined_hungarian_x_inv_obj"] = feats["tta_rf_all_hungarian_cost"] / n_obj_est
+
+    # Free-Energy OOD Score on raw foreground logits: E(q) = -logsumexp_c(l_{q,c}) (higher = more OOD)
+    fg_logits_final = final_logits[fg_idx]  # [N_fg, nc]
+    l_max = np.max(fg_logits_final, axis=1, keepdims=True)
+    free_energy = -(l_max[:, 0] + np.log(np.sum(np.exp(fg_logits_final - l_max), axis=1) + EPS))
+    feats["rf_free_energy_cw"] = weighted_mean(free_energy, fg_w)
+    feats["rf_free_energy_max"] = float(np.max(free_energy))
+
     # Analytical composite SetCriterion self-consistency loss proxy (weights 1 / 5 / 2)
-    tta_l1_term = feats.get("tta_rf_all_box_l1", 0.0)
-    tta_giou_term = feats.get("tta_rf_all_giou_instab", 0.0)
+    tta_l1_term = feats.get("tta_rf_all_box_l1", 0.0) + 0.5 * feats.get("tta_scale_final_box_l1_cw", 0.0)
+    tta_giou_term = feats.get("tta_rf_all_giou_instab", 0.0) + 0.5 * feats.get("tta_scale_final_giou_instab_cw", 0.0)
     feats["rf_composite_loss_proxy"] = (
         feats["rf_all_stages_exp_iabce"]
         + 5.0 * (feats["rf_l1_sum_stages_cw"] + tta_l1_term)
@@ -972,7 +1090,12 @@ def extract_rfdetr_image_features(
     # =========================================================================
     # FAMILY 6: Internal Decoder HS, Deformable Cross-Attn & DINOv2 Saliency
     # =========================================================================
+    top1_q = int(fg_idx[int(np.argmax(fg_w))])
+    top1_pred_cls = int(top1_c_final[top1_q])
+    top1_dino_roi_emb = _dino_roi_pool(dino_deep_map, final_boxes_xyxy[top1_q], imgsz=imgsz)
+
     fg_hs_emb = np.zeros((hs_dim,), dtype=np.float32)
+    top1_hs_emb = np.zeros((hs_dim,), dtype=np.float32)
     if hs_layers is not None and hs_layers.ndim == 3 and hs_layers.shape[0] >= 1:
         h_last = hs_layers[-1]  # [Q, D]
         nl = np.maximum(np.linalg.norm(h_last, axis=-1), EPS)
@@ -982,6 +1105,7 @@ def extract_rfdetr_image_features(
 
         w_norm = fg_w / max(float(np.sum(fg_w)), EPS)
         fg_hs_emb = np.sum(h_last[fg_idx] * w_norm[:, None], axis=0).astype(np.float32)
+        top1_hs_emb = h_last[top1_q].astype(np.float32)
 
         if hs_layers.shape[0] >= 2:
             h0 = hs_layers[0]
@@ -1028,7 +1152,7 @@ def extract_rfdetr_image_features(
         feats["ca_offset_norm_last_fg_mean"] = 0.0
         feats["ca_offset_head_std_last_fg_mean"] = 0.0
 
-    # DINOv2 Unexplained Foreground Saliency (label-free False Negative detector)
+    # DINOv2 Unexplained Foreground Saliency & Connected Salient Blobs (False Negative detector)
     ch, hh, ww = dino_deep_map.shape
     border_mask = np.zeros((hh, ww), dtype=bool)
     border_mask[0, :] = True
@@ -1049,14 +1173,20 @@ def extract_rfdetr_image_features(
         y2 = int(np.clip(math.ceil(b[3] / imgsz * hh), y1 + 1, hh))
         det_mask[y1:y2, x1:x2] = True
 
+    in_sal = float(np.mean(sal_map[det_mask])) if np.any(det_mask) else 0.05
     if np.any(~det_mask):
         out_sal = sal_map[~det_mask]
         feats["dino_unexp_sal_max"] = float(np.max(out_sal))
         feats["dino_unexp_sal_q90"] = float(np.percentile(out_sal, 90))
+        sal_thr = max(0.25, 0.70 * in_sal)
+        unexp_blob_mask = (~det_mask) & (sal_map >= sal_thr)
+        feats["dino_unexp_sal_area_frac"] = float(np.mean(unexp_blob_mask))
+        feats["dino_unexp_sal_blob_max"] = _largest_connected_blob_frac(unexp_blob_mask)
     else:
         feats["dino_unexp_sal_max"] = 0.0
         feats["dino_unexp_sal_q90"] = 0.0
-    in_sal = float(np.mean(sal_map[det_mask])) if np.any(det_mask) else 0.05
+        feats["dino_unexp_sal_area_frac"] = 0.0
+        feats["dino_unexp_sal_blob_max"] = 0.0
     feats["dino_unexp_sal_ratio"] = feats["dino_unexp_sal_q90"] / max(in_sal, 0.05)
 
     # =========================================================================
@@ -1120,7 +1250,7 @@ def extract_rfdetr_image_features(
     feats.update(neck_feats)
     feats.update(img_feats)
 
-    return feats, class_max_conf, fg_hs_emb
+    return feats, class_max_conf, fg_hs_emb, top1_hs_emb, top1_dino_roi_emb, top1_pred_cls
 
 
 def _cosine_knn_distances(
@@ -1170,29 +1300,234 @@ def _cosine_knn_distances(
     return d_1nn, d_5nn, norms[:, 0].astype(np.float32)
 
 
+def _compute_class_proto_and_knn_disagreement(
+    query_embs: np.ndarray,
+    pred_cls: np.ndarray,
+    ref_obj_embs: np.ndarray | None,
+    ref_obj_labels: np.ndarray | None,
+    ref_obj_img_idx: np.ndarray | None,
+    nc: int,
+    prefix: str,
+    knn_k: int = 5,
+) -> dict[str, np.ndarray]:
+    """Label-free anti-overconfidence detector via train class prototypes & k-NN vote disagreement.
+
+    Strictly applies Leave-One-Out whenever `ref_obj_img_idx` identifies objects from the same image.
+    """
+    n = len(query_embs)
+    proto_dist = np.zeros(n, dtype=np.float32)
+    proto_margin_ratio = np.ones(n, dtype=np.float32)
+    knn_disagree = np.zeros(n, dtype=np.float32)
+
+    if ref_obj_embs is None or ref_obj_labels is None or len(ref_obj_embs) < 2:
+        return {
+            f"{prefix}_pred_cls_proto_dist": proto_dist,
+            f"{prefix}_proto_margin_ratio": proto_margin_ratio,
+            f"{prefix}_knn_cls_disagreement": knn_disagree,
+        }
+
+    q_f32 = query_embs.astype(np.float32)
+    q_unit = q_f32 / np.maximum(np.linalg.norm(q_f32, axis=1, keepdims=True), EPS)
+    r_f32 = ref_obj_embs.astype(np.float32)
+    r_unit = r_f32 / np.maximum(np.linalg.norm(r_f32, axis=1, keepdims=True), EPS)
+    r_lbl = ref_obj_labels.astype(np.int64)
+    has_loo = ref_obj_img_idx is not None and len(ref_obj_img_idx) == len(r_lbl)
+
+    # Precompute class sums & counts for O(1) LOO prototype adjustment
+    cls_sum = np.zeros((nc, r_unit.shape[1]), dtype=np.float32)
+    cls_cnt = np.zeros((nc,), dtype=np.int32)
+    for c in range(nc):
+        cm = r_lbl == c
+        if np.any(cm):
+            cls_sum[c] = np.sum(r_unit[cm], axis=0)
+            cls_cnt[c] = int(np.sum(cm))
+    valid_cls = cls_cnt > 0
+    protos = np.zeros_like(cls_sum)
+    if np.any(valid_cls):
+        p_raw = cls_sum[valid_cls] / np.maximum(cls_cnt[valid_cls, None], 1)
+        protos[valid_cls] = p_raw / np.maximum(np.linalg.norm(p_raw, axis=1, keepdims=True), EPS)
+
+    # Precompute index map image -> ref object positions for fast LOO masking
+    img_to_cols: dict[int, np.ndarray] = {}
+    if has_loo and ref_obj_img_idx is not None:
+        for col, img_i in enumerate(ref_obj_img_idx.tolist()):
+            img_to_cols.setdefault(int(img_i), []).append(col)
+        img_to_cols = {k: np.array(v, dtype=np.int64) for k, v in img_to_cols.items()}
+
+    # Batched cosine similarity to all reference objects [N, M] & class prototypes [N, nc]
+    sim_obj = np.clip(q_unit @ r_unit.T, -1.0, 1.0)
+    sim_proto = np.clip(q_unit @ protos.T, -1.0, 1.0)
+
+    k_eff = min(knn_k, len(r_lbl))
+    for i in range(n):
+        c_hat = int(pred_cls[i])
+        row_sim = sim_obj[i]
+        loo_cols = img_to_cols.get(i)
+
+        # 1. k-NN class vote disagreement
+        if loo_cols is not None and len(r_lbl) > len(loo_cols):
+            row_sim = row_sim.copy()
+            row_sim[loo_cols] = -2.0
+        if k_eff < len(r_lbl):
+            top_cols = np.argpartition(-row_sim, k_eff - 1)[:k_eff]
+        else:
+            top_cols = np.arange(len(r_lbl))
+        valid_top = top_cols[row_sim[top_cols] > -1.5]
+        if valid_top.size > 0:
+            weights = np.maximum(row_sim[valid_top] + 1.0, EPS)
+            disagree = (r_lbl[valid_top] != c_hat).astype(np.float32)
+            knn_disagree[i] = float(np.sum(disagree * weights) / np.sum(weights))
+
+        # 2. Class-conditional prototype distance & rival-class margin ratio
+        d_all = np.full(nc, 2.0, dtype=np.float32)
+        d_all[valid_cls] = 1.0 - sim_proto[i, valid_cls]
+        if loo_cols is not None:
+            # Adjust prototypes for classes present in image i (strict LOO)
+            for c_hit in np.unique(r_lbl[loo_cols]):
+                c_int = int(c_hit)
+                c_cols = loo_cols[r_lbl[loo_cols] == c_int]
+                rem_cnt = int(cls_cnt[c_int]) - int(len(c_cols))
+                if rem_cnt > 0:
+                    adj_v = cls_sum[c_int] - np.sum(r_unit[c_cols], axis=0)
+                    adj_n = float(np.linalg.norm(adj_v))
+                    if adj_n > EPS:
+                        d_all[c_int] = 1.0 - float(np.clip(np.dot(q_unit[i], adj_v / adj_n), -1.0, 1.0))
+                else:
+                    d_all[c_int] = 2.0
+
+        d_pred = float(d_all[c_hat]) if (0 <= c_hat < nc and d_all[c_hat] < 1.99) else 0.5
+        other_mask = np.ones(nc, dtype=bool)
+        if 0 <= c_hat < nc:
+            other_mask[c_hat] = False
+        other_valid = d_all[other_mask & (d_all < 1.99)]
+        d_rival = float(np.min(other_valid)) if other_valid.size > 0 else d_pred
+        proto_dist[i] = d_pred
+        proto_margin_ratio[i] = float(d_pred / max(d_rival, 0.05))
+
+    return {
+        f"{prefix}_pred_cls_proto_dist": proto_dist,
+        f"{prefix}_proto_margin_ratio": proto_margin_ratio,
+        f"{prefix}_knn_cls_disagreement": knn_disagree,
+    }
+
+
 def compute_novelty_and_badge_features(
     emb_p4: np.ndarray,
     emb_p5: np.ndarray,
     emb_hs: np.ndarray,
+    top1_hs_emb: np.ndarray,
+    top1_dino_roi_emb: np.ndarray,
+    top1_pred_cls: np.ndarray,
+    class_max_conf: np.ndarray,
     splits: list[str],
     bce_ent_mean: np.ndarray,
     loc_unc_mean: np.ndarray,
+    inv_soft_obj: np.ndarray,
+    nc: int,
     ref_emb_concat: np.ndarray | None = None,
     ref_emb_hs: np.ndarray | None = None,
+    ref_hs_obj_embs: np.ndarray | None = None,
+    ref_hs_obj_labels: np.ndarray | None = None,
+    ref_hs_obj_img_idx: np.ndarray | None = None,
+    ref_dino_roi_embs: np.ndarray | None = None,
+    ref_dino_roi_labels: np.ndarray | None = None,
+    ref_dino_roi_img_idx: np.ndarray | None = None,
+    train_cls_counts: np.ndarray | None = None,
+    val_cls_loss_sum: np.ndarray | None = None,
+    val_cls_loss_cnt: np.ndarray | None = None,
+    img_gt_cls_sets: list[list[int]] | None = None,
+    y_loss_total: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """Family 8: Dual latent novelty (Neck + Object-Centric Decoder Query `hs`) & BADGE proxies."""
+    """Family 8: Dual latent novelty, anti-overconfidence prototypes/k-NN, class priors & BADGE."""
     emb_cat = np.concatenate([emb_p4, emb_p5], axis=1).astype(np.float32)
     d_1nn, d_5nn, raw_norms = _cosine_knn_distances(emb_cat, splits=splits, ref_emb=ref_emb_concat)
     hs_1nn, hs_5nn, _ = _cosine_knn_distances(emb_hs, splits=splits, ref_emb=ref_emb_hs)
 
-    return {
+    out: dict[str, np.ndarray] = {
         "novelty_cos_1nn": d_1nn,
         "novelty_cos_5nn_mean": d_5nn,
         "dec_hs_novelty_1nn": hs_1nn,
         "dec_hs_novelty_5nn": hs_5nn,
+        # Amplified novelty for 1-object / few-object images (matches SetCriterion 1/num_boxes)
+        "dec_hs_novelty_1nn_x_inv_obj": (hs_1nn * inv_soft_obj.astype(np.float32)).astype(np.float32),
         "badge_proxy_bce": raw_norms * bce_ent_mean.astype(np.float32),
         "badge_proxy_loc": raw_norms * loc_unc_mean.astype(np.float32),
     }
+
+    # Anti-overconfidence: class-conditional prototypes & k-NN disagreement in `hs` and DINOv2 RoI spaces
+    out.update(
+        _compute_class_proto_and_knn_disagreement(
+            query_embs=top1_hs_emb,
+            pred_cls=top1_pred_cls,
+            ref_obj_embs=ref_hs_obj_embs,
+            ref_obj_labels=ref_hs_obj_labels,
+            ref_obj_img_idx=ref_hs_obj_img_idx,
+            nc=nc,
+            prefix="hs",
+        )
+    )
+    out.update(
+        _compute_class_proto_and_knn_disagreement(
+            query_embs=top1_dino_roi_emb,
+            pred_cls=top1_pred_cls,
+            ref_obj_embs=ref_dino_roi_embs,
+            ref_obj_labels=ref_dino_roi_labels,
+            ref_obj_img_idx=ref_dino_roi_img_idx,
+            nc=nc,
+            prefix="dino_roi",
+        )
+    )
+
+    # Label-free per-class rarity & unseen-val difficulty priors (strict LOO on train/val)
+    n = len(splits)
+    pred_inv_freq = np.zeros(n, dtype=np.float32)
+    pred_inv_freq_cw = np.zeros(n, dtype=np.float32)
+    pred_val_prior = np.zeros(n, dtype=np.float32)
+
+    if train_cls_counts is not None and len(train_cls_counts) == nc:
+        tot_tr_inst = float(np.sum(train_cls_counts))
+        base_inv_freq = np.log1p(tot_tr_inst / (train_cls_counts.astype(np.float32) + 1.0))
+        for i in range(n):
+            inv_f = base_inv_freq
+            if splits[i] == "train" and img_gt_cls_sets is not None and img_gt_cls_sets[i]:
+                adj_cnt = train_cls_counts.astype(np.float32).copy()
+                for c_gt in img_gt_cls_sets[i]:
+                    if 0 <= c_gt < nc:
+                        adj_cnt[c_gt] = max(0.0, adj_cnt[c_gt] - 1.0)
+                inv_f = np.log1p(max(1.0, float(np.sum(adj_cnt))) / (adj_cnt + 1.0))
+            c_hat = int(top1_pred_cls[i])
+            pred_inv_freq[i] = float(inv_f[c_hat]) if 0 <= c_hat < nc else 0.0
+            cw_w = np.where(class_max_conf[i] >= 0.15, class_max_conf[i], 0.0)
+            w_s = float(np.sum(cw_w))
+            pred_inv_freq_cw[i] = float(np.sum(cw_w * inv_f) / w_s) if w_s > EPS else pred_inv_freq[i]
+
+    if val_cls_loss_sum is not None and val_cls_loss_cnt is not None and len(val_cls_loss_cnt) == nc:
+        tot_vc = float(np.sum(val_cls_loss_cnt))
+        global_val_mean = float(np.sum(val_cls_loss_sum) / max(tot_vc, 1.0))
+        smooth_m = 3.0  # Empirical Bayes shrinkage toward global val mean for rare classes
+        for i in range(n):
+            c_hat = int(top1_pred_cls[i])
+            if 0 <= c_hat < nc:
+                s_c = float(val_cls_loss_sum[c_hat])
+                n_c = float(val_cls_loss_cnt[c_hat])
+                # Strict LOO when evaluating on val split itself
+                if (
+                    splits[i] == "val"
+                    and y_loss_total is not None
+                    and math.isfinite(float(y_loss_total[i]))
+                    and img_gt_cls_sets is not None
+                    and c_hat in img_gt_cls_sets[i]
+                ):
+                    s_c = max(0.0, s_c - float(y_loss_total[i]))
+                    n_c = max(0.0, n_c - 1.0)
+                pred_val_prior[i] = float((s_c + smooth_m * global_val_mean) / (n_c + smooth_m))
+            else:
+                pred_val_prior[i] = global_val_mean
+
+    out["pred_cls_inv_log_freq"] = pred_inv_freq
+    out["pred_cls_inv_log_freq_cw"] = pred_inv_freq_cw
+    out["pred_cls_val_loss_prior"] = pred_val_prior
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1506,12 +1841,27 @@ def extract_dataset_npz(
     emb_p4_list: list[np.ndarray] = []
     emb_p5_list: list[np.ndarray] = []
     emb_hs_list: list[np.ndarray] = []
+    top1_hs_list: list[np.ndarray] = []
+    top1_dino_roi_list: list[np.ndarray] = []
+    top1_pred_cls_list: list[int] = []
     class_max_conf_list: list[np.ndarray] = []
     loss_total_list: list[float] = []
     loss_box_list: list[float] = []
     loss_cls_list: list[float] = []
     loss_giou_list: list[float] = []
     num_gt_list: list[int] = []
+    img_gt_cls_sets: list[list[int]] = []
+    # Reference banks built strictly from labeled `train` objects (+ `val` loss priors)
+    train_hs_obj_embs_list: list[np.ndarray] = []
+    train_hs_obj_labels_list: list[int] = []
+    train_hs_obj_img_idx_list: list[int] = []
+    train_dino_roi_embs_list: list[np.ndarray] = []
+    train_dino_roi_labels_list: list[int] = []
+    train_dino_roi_img_idx_list: list[int] = []
+    train_cls_counts = np.zeros((nc,), dtype=np.int32)
+    val_cls_loss_sum = np.zeros((nc,), dtype=np.float64)
+    val_cls_loss_cnt = np.zeros((nc,), dtype=np.int32)
+
     img_p_025_list: list[float] = []
     img_r_025_list: list[float] = []
     img_f1_025_list: list[float] = []
@@ -1520,6 +1870,13 @@ def extract_dataset_npz(
     fn_025_total = 0
     image_ids: list[str] = []
     split_names: list[str] = []
+
+    scale_tta_target = 0.85
+    scaled_res = max(32, int(round(resolution * scale_tta_target)))
+    scale_pad_total = resolution - scaled_res
+    scale_pad_l = scale_pad_total // 2
+    scale_pad_r = scale_pad_total - scale_pad_l
+    actual_scale_factor = float(scaled_res) / float(resolution)
 
     use_pool = workers > 1 and batch_size > 1
     executor = ThreadPoolExecutor(max_workers=workers) if use_pool else None
@@ -1593,7 +1950,7 @@ def extract_dataset_npz(
                 else:
                     pp_batch = None
 
-                # --- Optional batched TTA Horizontal-Flip pass ---
+                # --- Optional batched TTA passes (Horizontal-Flip + Scale-Jitter 0.85x) ---
                 if use_tta:
                     capture_decoder_internals[0] = False
                     tensor_flip = torch.flip(tensor_batch, dims=[3])
@@ -1604,14 +1961,34 @@ def extract_dataset_npz(
                     f_st_boxes_xy_b, f_st_boxes_cx_b, f_st_probs_b, f_st_logits_b = (
                         unpack_rfdetr_outputs_batch(outputs_flip, nc=nc, imgsz=resolution)
                     )
+
+                    # Centered downscale + zero-pad (breaks symmetric overconfident misclassifications)
+                    tensor_small = torch.nn.functional.interpolate(
+                        tensor_batch,
+                        size=(scaled_res, scaled_res),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    tensor_scale = torch.nn.functional.pad(
+                        tensor_small,
+                        (scale_pad_l, scale_pad_r, scale_pad_l, scale_pad_r),
+                        value=0.0,
+                    )
+                    outputs_scale = raw_model(tensor_scale)
+                    s_st_boxes_xy_b, s_st_boxes_cx_b, s_st_probs_b, s_st_logits_b = (
+                        unpack_rfdetr_outputs_batch(outputs_scale, nc=nc, imgsz=resolution)
+                    )
                 else:
                     neck_flip_batch = None
                     f_st_boxes_xy_b = f_st_boxes_cx_b = None
                     f_st_probs_b = f_st_logits_b = None
+                    s_st_boxes_xy_b = s_st_boxes_cx_b = None
+                    s_st_probs_b = s_st_logits_b = None
 
                 # --- Per-image feature extraction, exact loss, and detection matching ---
                 dino_deep_batch = enc_orig_batch[-1] if enc_orig_batch else neck_orig_batch[-1]
                 for bi in range(cur_bs):
+                    img_global_idx = len(tabular_rows)
                     split, img_id, img_path, _img_sq, img_feats, gt_cls_np, gt_xywh_np = prepped[bi]
 
                     neck_orig = [arr[bi] for arr in neck_orig_batch]
@@ -1626,12 +2003,23 @@ def extract_dataset_npz(
                         emb_p4_f = None
                         emb_p5_f = None
 
-                    row, cls_max_conf, fg_hs_emb = extract_rfdetr_image_features(
+                    hs_item = hs_orig_batch[:, bi] if hs_orig_batch is not None else None
+                    final_boxes_item = st_boxes_xy_b[-1][bi]
+                    dino_map_item = dino_deep_batch[bi]
+
+                    (
+                        row,
+                        cls_max_conf,
+                        fg_hs_emb,
+                        top1_hs_emb,
+                        top1_dino_roi_emb,
+                        top1_pred_cls,
+                    ) = extract_rfdetr_image_features(
                         stage_boxes_xyxy=[sb[bi] for sb in st_boxes_xy_b],
                         stage_boxes_cxcywh=[sb[bi] for sb in st_boxes_cx_b],
                         stage_probs=[sp[bi] for sp in st_probs_b],
                         stage_logits=[sl[bi] for sl in st_logits_b],
-                        hs_layers=hs_orig_batch[:, bi] if hs_orig_batch is not None else None,
+                        hs_layers=hs_item,
                         ca_attn_ent=ca_ent_batch[:, bi] if ca_ent_batch is not None else None,
                         ca_offset_norm=(
                             ca_off_norm_batch[:, bi] if ca_off_norm_batch is not None else None
@@ -1639,7 +2027,7 @@ def extract_dataset_npz(
                         ca_offset_head_std=(
                             ca_off_std_batch[:, bi] if ca_off_std_batch is not None else None
                         ),
-                        dino_deep_map=dino_deep_batch[bi],
+                        dino_deep_map=dino_map_item,
                         neck_feats=neck_feats,
                         img_feats=img_feats,
                         imgsz=resolution,
@@ -1660,6 +2048,23 @@ def extract_dataset_npz(
                         flip_stage_logits=(
                             [sl[bi] for sl in f_st_logits_b] if f_st_logits_b is not None else None
                         ),
+                        scale_stage_boxes_xyxy=(
+                            [sb[bi] for sb in s_st_boxes_xy_b]
+                            if s_st_boxes_xy_b is not None
+                            else None
+                        ),
+                        scale_stage_boxes_cxcywh=(
+                            [sb[bi] for sb in s_st_boxes_cx_b]
+                            if s_st_boxes_cx_b is not None
+                            else None
+                        ),
+                        scale_stage_probs=(
+                            [sp[bi] for sp in s_st_probs_b] if s_st_probs_b is not None else None
+                        ),
+                        scale_stage_logits=(
+                            [sl[bi] for sl in s_st_logits_b] if s_st_logits_b is not None else None
+                        ),
+                        scale_tta_factor=actual_scale_factor,
                         emb_p4_orig=neck_embs[1],
                         emb_p4_flip=emb_p4_f,
                         emb_p5_orig=neck_embs[2],
@@ -1698,6 +2103,40 @@ def extract_dataset_npz(
                             elif k.startswith("loss_giou"):
                                 l_giou += val
                         l_tot = l_box + l_cls + l_giou
+
+                        # Build labeled reference banks strictly from `train` objects (+ `val` class loss priors)
+                        unique_gt_cls = sorted({int(c) for c in gt_cls_np.tolist() if 0 <= int(c) < nc})
+                        img_gt_cls_sets.append(unique_gt_cls)
+                        if split == "train" and n_gt > 0:
+                            gt_xyxy_np = cxcywh_norm_to_xyxy_px(gt_xywh_np, imgsz=resolution)
+                            iou_gt_q = (
+                                pairwise_iou_numpy(gt_xyxy_np, final_boxes_item)
+                                if len(final_boxes_item) > 0
+                                else np.zeros((n_gt, 0), dtype=np.float32)
+                            )
+                            h_last_item = (
+                                hs_item[-1] if (hs_item is not None and hs_item.ndim == 3) else None
+                            )
+                            for gi in range(n_gt):
+                                c_gt = int(gt_cls_np[gi])
+                                if not (0 <= c_gt < nc):
+                                    continue
+                                train_cls_counts[c_gt] += 1
+                                # DINOv2 RoI embedding directly from GT box
+                                roi_emb = _dino_roi_pool(dino_map_item, gt_xyxy_np[gi], imgsz=resolution)
+                                train_dino_roi_embs_list.append(roi_emb)
+                                train_dino_roi_labels_list.append(c_gt)
+                                train_dino_roi_img_idx_list.append(img_global_idx)
+                                # Best-IoU decoder query `hs` embedding for this GT object
+                                if h_last_item is not None and iou_gt_q.shape[1] > 0:
+                                    q_best = int(np.argmax(iou_gt_q[gi]))
+                                    train_hs_obj_embs_list.append(h_last_item[q_best].astype(np.float32))
+                                    train_hs_obj_labels_list.append(c_gt)
+                                    train_hs_obj_img_idx_list.append(img_global_idx)
+                        elif split == "val" and unique_gt_cls and math.isfinite(l_tot):
+                            for c_gt in unique_gt_cls:
+                                val_cls_loss_sum[c_gt] += l_tot
+                                val_cls_loss_cnt[c_gt] += 1
 
                         # Detection matching for mAP50-95 / mAP50 / mAP75 / P / R / F1
                         if det_metrics is not None and pp_batch is not None:
@@ -1766,12 +2205,16 @@ def extract_dataset_npz(
                     else:
                         n_gt = -1
                         l_box = l_cls = l_giou = l_tot = float("nan")
+                        img_gt_cls_sets.append([])
 
                     tabular_rows.append(row)
                     emb_p3_list.append(neck_embs[0])
                     emb_p4_list.append(neck_embs[1])
                     emb_p5_list.append(neck_embs[2])
                     emb_hs_list.append(fg_hs_emb)
+                    top1_hs_list.append(top1_hs_emb)
+                    top1_dino_roi_list.append(top1_dino_roi_emb)
+                    top1_pred_cls_list.append(top1_pred_cls)
                     class_max_conf_list.append(cls_max_conf)
                     loss_total_list.append(l_tot)
                     loss_box_list.append(l_box)
@@ -1796,11 +2239,55 @@ def extract_dataset_npz(
     emb_p4 = np.stack(emb_p4_list, axis=0).astype(np.float32)
     emb_p5 = np.stack(emb_p5_list, axis=0).astype(np.float32)
     emb_hs = np.stack(emb_hs_list, axis=0).astype(np.float32)
+    top1_hs_arr = np.stack(top1_hs_list, axis=0).astype(np.float32)
+    top1_dino_roi_arr = np.stack(top1_dino_roi_list, axis=0).astype(np.float32)
+    top1_pred_cls_arr = np.array(top1_pred_cls_list, dtype=np.int64)
     class_max_conf = np.stack(class_max_conf_list, axis=0).astype(np.float32)
 
-    # --- Family 8: Dual Novelty (Neck + Object-Centric Decoder Query `hs`) & BADGE ---
+    y_loss_total = np.array(loss_total_list, dtype=np.float32)
+    y_loss_box = np.array(loss_box_list, dtype=np.float32)
+    y_loss_cls = np.array(loss_cls_list, dtype=np.float32)
+    y_loss_giou = np.array(loss_giou_list, dtype=np.float32)
+
+    # Assemble local reference banks (strictly from `train` split when available)
+    local_hs_obj_embs = (
+        np.stack(train_hs_obj_embs_list, axis=0).astype(np.float32)
+        if train_hs_obj_embs_list
+        else None
+    )
+    local_hs_obj_labels = (
+        np.array(train_hs_obj_labels_list, dtype=np.int64) if train_hs_obj_labels_list else None
+    )
+    local_hs_obj_img_idx = (
+        np.array(train_hs_obj_img_idx_list, dtype=np.int64) if train_hs_obj_img_idx_list else None
+    )
+    local_dino_roi_embs = (
+        np.stack(train_dino_roi_embs_list, axis=0).astype(np.float32)
+        if train_dino_roi_embs_list
+        else None
+    )
+    local_dino_roi_labels = (
+        np.array(train_dino_roi_labels_list, dtype=np.int64) if train_dino_roi_labels_list else None
+    )
+    local_dino_roi_img_idx = (
+        np.array(train_dino_roi_img_idx_list, dtype=np.int64)
+        if train_dino_roi_img_idx_list
+        else None
+    )
+
+    # --- Family 8: Dual Novelty, Anti-Overconfidence Prototypes/k-NN, Class Priors & BADGE ---
     ref_emb_concat: np.ndarray | None = None
     ref_emb_hs: np.ndarray | None = None
+    ref_hs_obj_embs = local_hs_obj_embs
+    ref_hs_obj_labels = local_hs_obj_labels
+    ref_hs_obj_img_idx = local_hs_obj_img_idx
+    ref_dino_roi_embs = local_dino_roi_embs
+    ref_dino_roi_labels = local_dino_roi_labels
+    ref_dino_roi_img_idx = local_dino_roi_img_idx
+    eff_train_cls_counts = train_cls_counts if int(np.sum(train_cls_counts)) > 0 else None
+    eff_val_cls_loss_sum = val_cls_loss_sum if int(np.sum(val_cls_loss_cnt)) > 0 else None
+    eff_val_cls_loss_cnt = val_cls_loss_cnt if int(np.sum(val_cls_loss_cnt)) > 0 else None
+
     if ref_npz is not None:
         ref_data = np.load(ref_npz, allow_pickle=False)
         ref_splits = ref_data["splits"]
@@ -1818,17 +2305,50 @@ def extract_dataset_npz(
             if "emb_hs" in ref_data:
                 ref_emb_hs = ref_data["emb_hs"].astype(np.float32)
 
+        # Load class-conditional object banks & class priors from ref_npz (100% label-free at test!)
+        if "ref_hs_obj_embs" in ref_data and "ref_hs_obj_labels" in ref_data:
+            ref_hs_obj_embs = ref_data["ref_hs_obj_embs"].astype(np.float32)
+            ref_hs_obj_labels = ref_data["ref_hs_obj_labels"].astype(np.int64)
+            ref_hs_obj_img_idx = None  # External reference -> no LOO masking
+        if "ref_dino_roi_embs" in ref_data and "ref_dino_roi_labels" in ref_data:
+            ref_dino_roi_embs = ref_data["ref_dino_roi_embs"].astype(np.float32)
+            ref_dino_roi_labels = ref_data["ref_dino_roi_labels"].astype(np.int64)
+            ref_dino_roi_img_idx = None
+        if "ref_train_cls_counts" in ref_data:
+            eff_train_cls_counts = ref_data["ref_train_cls_counts"].astype(np.int32)
+        if "ref_val_cls_loss_sum" in ref_data and "ref_val_cls_loss_cnt" in ref_data:
+            eff_val_cls_loss_sum = ref_data["ref_val_cls_loss_sum"].astype(np.float64)
+            eff_val_cls_loss_cnt = ref_data["ref_val_cls_loss_cnt"].astype(np.int32)
+
     bce_ent_mean_arr = np.array([r["cls_bce_ent_mean"] for r in tabular_rows], dtype=np.float32)
     loc_unc_mean_arr = np.array([r["loc_iou_unc_mean"] for r in tabular_rows], dtype=np.float32)
+    inv_soft_obj_arr = np.array([r["rf_inv_soft_obj_count"] for r in tabular_rows], dtype=np.float32)
     fam8 = compute_novelty_and_badge_features(
         emb_p4=emb_p4,
         emb_p5=emb_p5,
         emb_hs=emb_hs,
+        top1_hs_emb=top1_hs_arr,
+        top1_dino_roi_emb=top1_dino_roi_arr,
+        top1_pred_cls=top1_pred_cls_arr,
+        class_max_conf=class_max_conf,
         splits=split_names,
         bce_ent_mean=bce_ent_mean_arr,
         loc_unc_mean=loc_unc_mean_arr,
+        inv_soft_obj=inv_soft_obj_arr,
+        nc=nc,
         ref_emb_concat=ref_emb_concat,
         ref_emb_hs=ref_emb_hs,
+        ref_hs_obj_embs=ref_hs_obj_embs,
+        ref_hs_obj_labels=ref_hs_obj_labels,
+        ref_hs_obj_img_idx=ref_hs_obj_img_idx,
+        ref_dino_roi_embs=ref_dino_roi_embs,
+        ref_dino_roi_labels=ref_dino_roi_labels,
+        ref_dino_roi_img_idx=ref_dino_roi_img_idx,
+        train_cls_counts=eff_train_cls_counts,
+        val_cls_loss_sum=eff_val_cls_loss_sum,
+        val_cls_loss_cnt=eff_val_cls_loss_cnt,
+        img_gt_cls_sets=img_gt_cls_sets if ref_npz is None else None,
+        y_loss_total=y_loss_total if ref_npz is None else None,
     )
     for i, row in enumerate(tabular_rows):
         for k, arr in fam8.items():
@@ -1838,11 +2358,6 @@ def extract_dataset_npz(
     X_tabular = np.array(
         [[row[k] for k in feature_names] for row in tabular_rows], dtype=np.float32
     )
-
-    y_loss_total = np.array(loss_total_list, dtype=np.float32)
-    y_loss_box = np.array(loss_box_list, dtype=np.float32)
-    y_loss_cls = np.array(loss_cls_list, dtype=np.float32)
-    y_loss_giou = np.array(loss_giou_list, dtype=np.float32)
 
     created_at_utc = datetime.now(timezone.utc).isoformat()
     split_counts = count_dataset_splits(data_dir)
@@ -1969,27 +2484,44 @@ def extract_dataset_npz(
         "per_class_metrics": per_class_summary,
     }
 
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        X_tabular=X_tabular,
-        feature_names=np.array(feature_names),
-        emb_p3=emb_p3,
-        emb_p4=emb_p4,
-        emb_p5=emb_p5,
-        emb_hs=emb_hs,
-        class_max_conf=class_max_conf,
-        y_loss_total=y_loss_total,
-        y_loss_box=y_loss_box,
-        y_loss_cls=y_loss_cls,
-        y_loss_giou=y_loss_giou,
+    npz_payload: dict[str, Any] = {
+        "X_tabular": X_tabular,
+        "feature_names": np.array(feature_names),
+        "emb_p3": emb_p3,
+        "emb_p4": emb_p4,
+        "emb_p5": emb_p5,
+        "emb_hs": emb_hs,
+        "class_max_conf": class_max_conf,
+        "y_loss_total": y_loss_total,
+        "y_loss_box": y_loss_box,
+        "y_loss_cls": y_loss_cls,
+        "y_loss_giou": y_loss_giou,
         # Keep y_loss_dfl key alias (= y_loss_giou) for seamless compatibility with LossPredictorNet
-        y_loss_dfl=y_loss_giou,
-        num_gt_boxes=np.array(num_gt_list, dtype=np.int32),
-        image_ids=np.array(image_ids),
-        splits=np.array(split_names),
-        metadata_json=np.array(json.dumps(metadata)),
-    )
+        "y_loss_dfl": y_loss_giou,
+        "num_gt_boxes": np.array(num_gt_list, dtype=np.int32),
+        "image_ids": np.array(image_ids),
+        "splits": np.array(split_names),
+        "metadata_json": np.array(json.dumps(metadata)),
+    }
+    if with_labels and len(img_p_025_list) == len(image_ids):
+        npz_payload["img_precision_at_025"] = np.array(img_p_025_list, dtype=np.float32)
+        npz_payload["img_recall_at_025"] = np.array(img_r_025_list, dtype=np.float32)
+        npz_payload["img_f1_at_025"] = np.array(img_f1_025_list, dtype=np.float32)
+    # Persist compact labeled reference banks in trainval .npz so --ref-npz carries them to test
+    if local_hs_obj_embs is not None and local_hs_obj_labels is not None:
+        npz_payload["ref_hs_obj_embs"] = local_hs_obj_embs
+        npz_payload["ref_hs_obj_labels"] = local_hs_obj_labels
+    if local_dino_roi_embs is not None and local_dino_roi_labels is not None:
+        npz_payload["ref_dino_roi_embs"] = local_dino_roi_embs
+        npz_payload["ref_dino_roi_labels"] = local_dino_roi_labels
+    if int(np.sum(train_cls_counts)) > 0:
+        npz_payload["ref_train_cls_counts"] = train_cls_counts
+    if int(np.sum(val_cls_loss_cnt)) > 0:
+        npz_payload["ref_val_cls_loss_sum"] = val_cls_loss_sum
+        npz_payload["ref_val_cls_loss_cnt"] = val_cls_loss_cnt
+
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_npz, **npz_payload)
 
     print("\n=== RF-DETR Extraction Complete ===")
     print(f"Saved .npz:     {out_npz.resolve()}")
@@ -2119,7 +2651,7 @@ def main() -> None:
     parser.add_argument(
         "--no-tta",
         action="store_true",
-        help="Disable horizontal-flip TTA epistemic consistency features (2x faster)",
+        help="Disable horizontal-flip & scale-jitter TTA epistemic consistency features (~3x faster)",
     )
     parser.add_argument(
         "--no-labels",

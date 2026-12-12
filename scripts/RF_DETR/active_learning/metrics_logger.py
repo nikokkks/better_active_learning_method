@@ -73,14 +73,39 @@ PERFORMANCE_CSV_COLUMNS: list[str] = [
     "predictor_test_spearman_dfl",
     "predictor_test_pearson_total",
     "predictor_test_kendall_total",
+    "predictor_test_ndcg20",
     "predictor_test_top10_lift",
     "predictor_test_top10_oracle_ratio",
     "predictor_test_top20_oracle_ratio",
+    # Top-N worst predicted images quality (mean true loss, selection precision@K, hit-rate in true top-10%, oracle ratio, detector P/F1)
+    "predictor_test_top50_mean_loss",
+    "predictor_test_top100_mean_loss",
+    "predictor_test_top200_mean_loss",
+    "predictor_test_top500_mean_loss",
+    "predictor_test_top50_precision",
+    "predictor_test_top100_precision",
+    "predictor_test_top200_precision",
+    "predictor_test_top500_precision",
+    "predictor_test_top50_in_top10pct",
+    "predictor_test_top100_in_top10pct",
+    "predictor_test_top200_in_top10pct",
+    "predictor_test_top500_in_top10pct",
+    "predictor_test_top50_oracle_ratio",
+    "predictor_test_top100_oracle_ratio",
+    "predictor_test_top200_oracle_ratio",
+    "predictor_test_top500_oracle_ratio",
+    "predictor_test_top100_det_precision",
+    "predictor_test_top200_det_precision",
+    "predictor_test_top500_det_precision",
+    "predictor_test_top100_det_f1",
+    "predictor_test_top200_det_f1",
+    "predictor_test_top500_det_f1",
     "predictor_oof_spearman_total",
     "predictor_oof_spearman_box",
     "predictor_oof_spearman_cls",
     "predictor_oof_spearman_dfl",
     "predictor_oof_spearman_yolo_val",
+    "predictor_oof_ndcg20_yolo_val",
     # Provenance
     "weights",
     "imgsz",
@@ -281,6 +306,85 @@ def top_k_capture_metrics(
         "mean_baseline": mean_base,
         "lift_vs_random": float(top_pred / max(mean_base, EPS)),
         "oracle_capture_ratio": float(top_pred / max(top_oracle, EPS)),
+    }
+
+
+def top_n_capture_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    k: int,
+    img_precision: np.ndarray | None = None,
+    img_f1: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Compute exact Top-N selection quality metrics for Active Learning.
+
+    Returns:
+      - mean_loss:        mean true loss of the top-N images predicted worst
+      - oracle_mean_loss: mean true loss of the actual top-N worst images
+      - oracle_ratio:     mean_loss / oracle_mean_loss
+      - lift_vs_random:   mean_loss / mean(y_true)
+      - precision_at_k:   fraction of predicted top-N that belong to the true top-N worst
+      - in_true_top10pct: fraction of predicted top-N that fall inside the true worst 10%
+      - det_precision:    mean per-image detector precision@0.25 on the selected top-N (if available)
+      - det_f1:           mean per-image detector F1@0.25 on the selected top-N (if available)
+    """
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.asarray(y_pred, dtype=np.float64).ravel()
+    valid = np.isfinite(yt) & np.isfinite(yp)
+    n = int(np.sum(valid))
+    if n == 0 or k <= 0:
+        return {
+            "k": 0,
+            "mean_loss": float("nan"),
+            "oracle_mean_loss": float("nan"),
+            "oracle_ratio": float("nan"),
+            "lift_vs_random": float("nan"),
+            "precision_at_k": float("nan"),
+            "in_true_top10pct": float("nan"),
+            "det_precision": float("nan"),
+            "det_f1": float("nan"),
+        }
+
+    yt_v = yt[valid]
+    yp_v = yp[valid]
+    k_eff = min(int(k), n)
+    ord_pred = np.argsort(-yp_v, kind="mergesort")
+    sel_idx = ord_pred[:k_eff]
+    desc_true = np.sort(yt_v)[::-1]
+
+    mean_base = float(np.mean(yt_v))
+    mean_loss = float(np.mean(yt_v[sel_idx]))
+    oracle_mean = float(np.mean(desc_true[:k_eff]))
+    thr_topk = float(desc_true[k_eff - 1])
+    thr_top10pct = float(np.quantile(yt_v, 0.90))
+
+    precision_at_k = float(np.mean(yt_v[sel_idx] >= thr_topk))
+    in_true_top10pct = float(np.mean(yt_v[sel_idx] >= thr_top10pct))
+
+    det_p = float("nan")
+    if img_precision is not None and len(img_precision) == len(yt):
+        p_sel = np.asarray(img_precision, dtype=np.float64).ravel()[valid][sel_idx]
+        p_fin = p_sel[np.isfinite(p_sel)]
+        if p_fin.size > 0:
+            det_p = float(np.mean(p_fin))
+
+    det_f1 = float("nan")
+    if img_f1 is not None and len(img_f1) == len(yt):
+        f_sel = np.asarray(img_f1, dtype=np.float64).ravel()[valid][sel_idx]
+        f_fin = f_sel[np.isfinite(f_sel)]
+        if f_fin.size > 0:
+            det_f1 = float(np.mean(f_fin))
+
+    return {
+        "k": k_eff,
+        "mean_loss": mean_loss,
+        "oracle_mean_loss": oracle_mean,
+        "oracle_ratio": float(mean_loss / max(oracle_mean, EPS)),
+        "lift_vs_random": float(mean_loss / max(mean_base, EPS)),
+        "precision_at_k": precision_at_k,
+        "in_true_top10pct": in_true_top10pct,
+        "det_precision": det_p,
+        "det_f1": det_f1,
     }
 
 

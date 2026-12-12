@@ -28,11 +28,12 @@ else
   PYTHON="python3"
 fi
 
-# Default parameters (tuned for RF-DETR on RTX 5060 8 GB, matching the YOLOv12 AL loop)
+# Default parameters (tuned for RF-DETR on RTX 5060 8 GB, with Top-Heavy Loss Predictor)
 MAX_CYCLES=25          # 0 = run continuously until test pool < N_SELECT
 N_SELECT=100
 VAL_RATIO="0.20"
 STRATEGY="topk"
+UCB_KAPPA="0.0"        # Optional UCB exploration bonus: pred + kappa * pred_std (e.g. 0.5)
 SEED=42
 RFDETR_MODEL="nano"    # nano | small | base | medium | large
 RFDETR_EPOCHS=100
@@ -43,9 +44,15 @@ RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560
 RFDETR_LR="1e-4"
 RFDETR_LR_ENCODER="1.5e-4"
 LP_EPOCHS=500
-LP_BATCH=128
-LP_LR="5e-6"
-LP_FOLDS=10
+LP_BATCH=64
+LP_LR="1e-4"
+LP_FOLDS=5
+LP_VAL_WEIGHT="0.70"
+LP_TOP_GAMMA="3.0"
+LP_LISTNET_WEIGHT="0.50"
+LP_LISTNET_TAU="0.60"
+LP_PINBALL_WEIGHT="0.25"
+LP_PINBALL_TAU="0.85"
 EXTRACT_BATCH=16
 EXTRACT_WORKERS=10
 METRICS_CSV="performances_rf_detr.csv"
@@ -55,21 +62,32 @@ usage() {
 Usage: $0 [options]
 
 Options:
-  --model NAME         RF-DETR variant: nano | small | base | medium | large (default: nano)
-  --max-cycles N       Stop after N cycles (default: 25; 0 = infinite until test pool < --n-select)
-  --n-select N         Images dispatched from test per cycle (default: 100)
-  --val-ratio R        Fraction of selected images moved to val (default: 0.20)
-  --strategy STR       Dispatch strategy: topk | hybrid | random (default: topk)
-  --epochs N           RF-DETR max training epochs per cycle (default: 100)
-  --batch N            RF-DETR per-step batch size (default: 8)
-  --grad-accum N       RF-DETR gradient accumulation steps (default: 2)
-  --patience N         RF-DETR early stopping patience (default: 15)
-  --imgsz N            Optional square resolution override; 0 = native (default: 0)
-  --extract-batch N    GPU batch size for feature/loss extraction (default: 16)
-  --extract-workers N  CPU threads for parallel image preprocessing (default: 10)
-  --seed N             Random seed (default: 42)
-  --metrics-csv P      Iterative CSV output path (default: performances_rf_detr.csv)
-  -h, --help           Show this help message
+  --model NAME           RF-DETR variant: nano | small | base | medium | large (default: nano)
+  --max-cycles N         Stop after N cycles (default: 25; 0 = infinite until test pool < --n-select)
+  --n-select N           Images dispatched from test per cycle (default: 100)
+  --val-ratio R          Fraction of selected images moved to val (default: 0.20)
+  --strategy STR         Dispatch strategy: topk | hybrid | random (default: topk)
+  --ucb-kappa K          Optional UCB exploration bonus: pred + K * std (default: 0.0)
+  --epochs N             RF-DETR max training epochs per cycle (default: 100)
+  --batch N              RF-DETR per-step batch size (default: 8)
+  --grad-accum N         RF-DETR gradient accumulation steps (default: 2)
+  --patience N           RF-DETR early stopping patience (default: 15)
+  --imgsz N              Optional square resolution override; 0 = native (default: 0)
+  --lp-epochs N          Loss Predictor epochs per fold (default: 500)
+  --lp-batch N           Loss Predictor batch size (default: 64)
+  --lp-lr LR             Loss Predictor AdamW learning rate (default: 1e-4)
+  --lp-folds N           Loss Predictor stratified K-folds (default: 5)
+  --val-weight W         Top-Heavy loss gradient weight on unseen val split (default: 0.70)
+  --top-gamma G          Top-Heavy pairwise upper-tail exponent (default: 3.0)
+  --listnet-weight W     Weight on upper-tail ListNet loss (default: 0.50)
+  --listnet-tau T        ListNet softmax temperature (default: 0.60)
+  --pinball-weight W     Weight on asymmetric upper-tail Pinball loss (default: 0.25)
+  --pinball-tau Q        Pinball upper quantile (default: 0.85)
+  --extract-batch N      GPU batch size for feature/loss extraction (default: 16)
+  --extract-workers N    CPU threads for parallel image preprocessing (default: 10)
+  --seed N               Random seed (default: 42)
+  --metrics-csv P        Iterative CSV output path (default: performances_rf_detr.csv)
+  -h, --help             Show this help message
 EOF
 }
 
@@ -80,11 +98,22 @@ while [[ $# -gt 0 ]]; do
     --n-select)        N_SELECT="$2"; shift 2 ;;
     --val-ratio)       VAL_RATIO="$2"; shift 2 ;;
     --strategy)        STRATEGY="$2"; shift 2 ;;
+    --ucb-kappa)       UCB_KAPPA="$2"; shift 2 ;;
     --epochs)          RFDETR_EPOCHS="$2"; shift 2 ;;
     --batch)           RFDETR_BATCH="$2"; shift 2 ;;
     --grad-accum)      RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)        RFDETR_PATIENCE="$2"; shift 2 ;;
     --imgsz)           RFDETR_IMGSZ="$2"; shift 2 ;;
+    --lp-epochs)       LP_EPOCHS="$2"; shift 2 ;;
+    --lp-batch)        LP_BATCH="$2"; shift 2 ;;
+    --lp-lr)           LP_LR="$2"; shift 2 ;;
+    --lp-folds)        LP_FOLDS="$2"; shift 2 ;;
+    --val-weight)      LP_VAL_WEIGHT="$2"; shift 2 ;;
+    --top-gamma)       LP_TOP_GAMMA="$2"; shift 2 ;;
+    --listnet-weight)  LP_LISTNET_WEIGHT="$2"; shift 2 ;;
+    --listnet-tau)     LP_LISTNET_TAU="$2"; shift 2 ;;
+    --pinball-weight)  LP_PINBALL_WEIGHT="$2"; shift 2 ;;
+    --pinball-tau)     LP_PINBALL_TAU="$2"; shift 2 ;;
     --extract-batch)   EXTRACT_BATCH="$2"; shift 2 ;;
     --extract-workers) EXTRACT_WORKERS="$2"; shift 2 ;;
     --seed)            SEED="$2"; shift 2 ;;
@@ -120,8 +149,9 @@ echo " Repo:        ${REPO_ROOT}"
 echo " Python:      ${PYTHON}"
 echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool test)"
 echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}, imgsz=${RFDETR_IMGSZ}"
-echo " Dispatch:    ${N_SELECT} imgs/cycle (val_ratio=${VAL_RATIO}, strategy=${STRATEGY})"
-echo " Extraction:  batch_size=${EXTRACT_BATCH}, workers=${EXTRACT_WORKERS}"
+echo " Predictor:   ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, batch=${LP_BATCH}, lr=${LP_LR}, Top-Heavy(val_w=${LP_VAL_WEIGHT}, gamma=${LP_TOP_GAMMA}, listnet=${LP_LISTNET_WEIGHT}@${LP_LISTNET_TAU}, pinball=${LP_PINBALL_WEIGHT}@${LP_PINBALL_TAU})"
+echo " Dispatch:    ${N_SELECT} imgs/cycle (val_ratio=${VAL_RATIO}, strategy=${STRATEGY}, ucb_kappa=${UCB_KAPPA})"
+echo " Extraction:  171 RF-DETR features (Flip+Scale TTA, Free-Energy, DINOv2 RoI/Blobs), batch_size=${EXTRACT_BATCH}, workers=${EXTRACT_WORKERS}"
 echo " Metrics CSV: ${METRICS_CSV}"
 echo "========================================================================"
 
@@ -191,7 +221,7 @@ while true; do
     --metrics-csv "${METRICS_CSV}"
 
   echo ""
-  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss (${LP_FOLDS}-fold)..."
+  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss Top-Heavy (${LP_FOLDS}-fold)..."
   "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor.py \
     --trainval-npz data/al_features_rf_detr_trainval.npz \
     --test-npz data/al_features_rf_detr_test_eval.npz \
@@ -199,6 +229,12 @@ while true; do
     --batch-size "${LP_BATCH}" \
     --lr "${LP_LR}" \
     --n-folds "${LP_FOLDS}" \
+    --val-weight "${LP_VAL_WEIGHT}" \
+    --top-gamma "${LP_TOP_GAMMA}" \
+    --listnet-weight "${LP_LISTNET_WEIGHT}" \
+    --listnet-tau "${LP_LISTNET_TAU}" \
+    --pinball-weight "${LP_PINBALL_WEIGHT}" \
+    --pinball-tau "${LP_PINBALL_TAU}" \
     --seed "${SEED}" \
     --out-dir runs/rf_detr/loss_predictor \
     --metrics-csv "${METRICS_CSV}"
@@ -213,11 +249,12 @@ while true; do
   echo ""
   echo "[$(timestamp)] [Cycle #${cycle} - Étape 5/5] Dispatch des ${N_SELECT} images sélectionnées (test -> train/val)..."
   dispatch_args=(
-    --predictions runs/rf_detr/loss_predictor/test_predictions.csv
+    --predictions runs/rf_detr/loss_predictor/test_predictions.npz
     --data-dir data
     --n-select "${N_SELECT}"
     --val-ratio "${VAL_RATIO}"
     --strategy "${STRATEGY}"
+    --ucb-kappa "${UCB_KAPPA}"
     --seed "${SEED}"
   )
   if [[ "${STRATEGY}" == "hybrid" ]]; then

@@ -28,7 +28,7 @@ else
   PYTHON="python3"
 fi
 
-# Default parameters (tuned for RF-DETR on RTX 5060 8 GB, with Top-Heavy Loss Predictor)
+# Default parameters (tuned for RF-DETR on RTX 5060 8 GB, with Shift-Proof Loss Predictor)
 MAX_CYCLES=25          # 0 = run continuously until test pool < N_SELECT
 N_SELECT=100
 VAL_RATIO="0.20"
@@ -43,11 +43,20 @@ RFDETR_PATIENCE=15
 RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560 base)
 RFDETR_LR="1e-4"
 RFDETR_LR_ENCODER="1.5e-4"
-LP_EPOCHS=500
+LP_ARCH="shift_proof_ens"  # shift_proof_ens (ENS_C_LSE) | residual_mlp | ens_b_lse | legacy_bignet
+LP_EPOCHS=160
 LP_BATCH=64
-LP_LR="1e-4"
+LP_LR="1.2e-3"
 LP_FOLDS=5
-LP_VAL_WEIGHT="0.70"
+LP_VAL_WEIGHT="0.85"
+LP_LAMBDA_WEIGHT="0.60"
+LP_LISTMLE_WEIGHT="0.40"
+LP_LISTMLE_TOPK="0.35"
+LP_FUSION="lse"        # lse | linear | power_rank
+LP_FUSION_BETA="1.5"
+LP_CKPT_MA="5"
+LP_MONO_L2="0.35"
+# Legacy BigNet flags (used only if --lp-arch legacy_bignet)
 LP_TOP_GAMMA="3.0"
 LP_LISTNET_WEIGHT="0.50"
 LP_LISTNET_TAU="0.60"
@@ -73,16 +82,19 @@ Options:
   --grad-accum N         RF-DETR gradient accumulation steps (default: 2)
   --patience N           RF-DETR early stopping patience (default: 15)
   --imgsz N              Optional square resolution override; 0 = native (default: 0)
-  --lp-epochs N          Loss Predictor epochs per fold (default: 500)
+  --lp-arch NAME         Loss Predictor architecture: shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet (default: shift_proof_ens)
+  --lp-epochs N          Loss Predictor epochs per fold (default: 160)
   --lp-batch N           Loss Predictor batch size (default: 64)
-  --lp-lr LR             Loss Predictor AdamW learning rate (default: 1e-4)
+  --lp-lr LR             Loss Predictor AdamW learning rate (default: 1.2e-3)
   --lp-folds N           Loss Predictor stratified K-folds (default: 5)
-  --val-weight W         Top-Heavy loss gradient weight on unseen val split (default: 0.70)
-  --top-gamma G          Top-Heavy pairwise upper-tail exponent (default: 3.0)
-  --listnet-weight W     Weight on upper-tail ListNet loss (default: 0.50)
-  --listnet-tau T        ListNet softmax temperature (default: 0.60)
-  --pinball-weight W     Weight on asymmetric upper-tail Pinball loss (default: 0.25)
-  --pinball-tau Q        Pinball upper quantile (default: 0.85)
+  --val-weight W         ChampRank gradient weight on unseen val split (default: 0.85)
+  --lambda-weight W      Weight on LambdaNDCG(y^1.5) loss (default: 0.60)
+  --listmle-weight W     Weight on truncated Top-K ListMLE loss (default: 0.40)
+  --listmle-topk F       Top-K fraction for ListMLE loss (default: 0.35)
+  --lp-fusion MODE       Ensemble fusion mode: lse | linear | power_rank (default: lse)
+  --lp-fusion-beta B     LogSumExp temperature / PowerRank exponent (default: 1.5)
+  --ckpt-ma-window W     MA window for -LambdaLoss checkpoint selection on val (default: 5)
+  --mono-l2 L            L2 shrinkage toward uniform positive prior in MonotonicRiskNet (default: 0.35)
   --extract-batch N      GPU batch size for feature/loss extraction (default: 16)
   --extract-workers N    CPU threads for parallel image preprocessing (default: 10)
   --seed N               Random seed (default: 42)
@@ -104,11 +116,19 @@ while [[ $# -gt 0 ]]; do
     --grad-accum)      RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)        RFDETR_PATIENCE="$2"; shift 2 ;;
     --imgsz)           RFDETR_IMGSZ="$2"; shift 2 ;;
+    --lp-arch)         LP_ARCH="$2"; shift 2 ;;
     --lp-epochs)       LP_EPOCHS="$2"; shift 2 ;;
     --lp-batch)        LP_BATCH="$2"; shift 2 ;;
     --lp-lr)           LP_LR="$2"; shift 2 ;;
     --lp-folds)        LP_FOLDS="$2"; shift 2 ;;
     --val-weight)      LP_VAL_WEIGHT="$2"; shift 2 ;;
+    --lambda-weight)   LP_LAMBDA_WEIGHT="$2"; shift 2 ;;
+    --listmle-weight)  LP_LISTMLE_WEIGHT="$2"; shift 2 ;;
+    --listmle-topk)    LP_LISTMLE_TOPK="$2"; shift 2 ;;
+    --lp-fusion)       LP_FUSION="$2"; shift 2 ;;
+    --lp-fusion-beta)  LP_FUSION_BETA="$2"; shift 2 ;;
+    --ckpt-ma-window)  LP_CKPT_MA="$2"; shift 2 ;;
+    --mono-l2)         LP_MONO_L2="$2"; shift 2 ;;
     --top-gamma)       LP_TOP_GAMMA="$2"; shift 2 ;;
     --listnet-weight)  LP_LISTNET_WEIGHT="$2"; shift 2 ;;
     --listnet-tau)     LP_LISTNET_TAU="$2"; shift 2 ;;
@@ -149,9 +169,9 @@ echo " Repo:        ${REPO_ROOT}"
 echo " Python:      ${PYTHON}"
 echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool test)"
 echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}, imgsz=${RFDETR_IMGSZ}"
-echo " Predictor:   ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, batch=${LP_BATCH}, lr=${LP_LR}, Top-Heavy(val_w=${LP_VAL_WEIGHT}, gamma=${LP_TOP_GAMMA}, listnet=${LP_LISTNET_WEIGHT}@${LP_LISTNET_TAU}, pinball=${LP_PINBALL_WEIGHT}@${LP_PINBALL_TAU})"
+echo " Predictor:   arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, lr=${LP_LR}, ChampRank(lam=${LP_LAMBDA_WEIGHT}+mle=${LP_LISTMLE_WEIGHT}@top${LP_LISTMLE_TOPK}, val_w=${LP_VAL_WEIGHT}), select=MA${LP_CKPT_MA}(-Lambda@val), fusion=${LP_FUSION}@${LP_FUSION_BETA}"
 echo " Dispatch:    ${N_SELECT} imgs/cycle (val_ratio=${VAL_RATIO}, strategy=${STRATEGY}, ucb_kappa=${UCB_KAPPA})"
-echo " Extraction:  171 RF-DETR features (Flip+Scale TTA, Free-Energy, DINOv2 RoI/Blobs), batch_size=${EXTRACT_BATCH}, workers=${EXTRACT_WORKERS}"
+echo " Extraction:  171 RF-DETR base features -> Ultra-V2(+G1..G5+G7/Mono42), batch_size=${EXTRACT_BATCH}, workers=${EXTRACT_WORKERS}"
 echo " Metrics CSV: ${METRICS_CSV}"
 echo "========================================================================"
 
@@ -221,23 +241,37 @@ while true; do
     --metrics-csv "${METRICS_CSV}"
 
   echo ""
-  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss Top-Heavy (${LP_FOLDS}-fold)..."
-  "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor.py \
-    --trainval-npz data/al_features_rf_detr_trainval.npz \
-    --test-npz data/al_features_rf_detr_test_eval.npz \
-    --epochs "${LP_EPOCHS}" \
-    --batch-size "${LP_BATCH}" \
-    --lr "${LP_LR}" \
-    --n-folds "${LP_FOLDS}" \
-    --val-weight "${LP_VAL_WEIGHT}" \
-    --top-gamma "${LP_TOP_GAMMA}" \
-    --listnet-weight "${LP_LISTNET_WEIGHT}" \
-    --listnet-tau "${LP_LISTNET_TAU}" \
-    --pinball-weight "${LP_PINBALL_WEIGHT}" \
-    --pinball-tau "${LP_PINBALL_TAU}" \
-    --seed "${SEED}" \
-    --out-dir runs/rf_detr/loss_predictor \
+  echo "[$(timestamp)] [Cycle #${cycle} - Étape 4/5] Entraînement du prédicteur de loss Shift-Proof (${LP_ARCH}, ${LP_FOLDS}-fold)..."
+  lp_args=(
+    --trainval-npz data/al_features_rf_detr_trainval.npz
+    --test-npz data/al_features_rf_detr_test_eval.npz
+    --arch "${LP_ARCH}"
+    --epochs "${LP_EPOCHS}"
+    --batch-size "${LP_BATCH}"
+    --lr "${LP_LR}"
+    --n-folds "${LP_FOLDS}"
+    --val-weight "${LP_VAL_WEIGHT}"
+    --lambda-weight "${LP_LAMBDA_WEIGHT}"
+    --listmle-weight "${LP_LISTMLE_WEIGHT}"
+    --listmle-topk "${LP_LISTMLE_TOPK}"
+    --fusion "${LP_FUSION}"
+    --fusion-beta "${LP_FUSION_BETA}"
+    --ckpt-ma-window "${LP_CKPT_MA}"
+    --mono-l2 "${LP_MONO_L2}"
+    --seed "${SEED}"
+    --out-dir runs/rf_detr/loss_predictor
     --metrics-csv "${METRICS_CSV}"
+  )
+  if [[ "${LP_ARCH}" == "legacy_bignet" ]]; then
+    lp_args+=(
+      --top-gamma "${LP_TOP_GAMMA}"
+      --listnet-weight "${LP_LISTNET_WEIGHT}"
+      --listnet-tau "${LP_LISTNET_TAU}"
+      --pinball-weight "${LP_PINBALL_WEIGHT}"
+      --pinball-tau "${LP_PINBALL_TAU}"
+    )
+  fi
+  "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor.py "${lp_args[@]}"
 
   # Vérifie qu'il reste assez d'images dans test avant de dispatcher
   n_test_now="$(count_images "data/test/images")"

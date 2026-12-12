@@ -129,56 +129,101 @@ def kcenter_greedy_select(
     return selected
 
 
+def _robust_z(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float64)
+    med = float(np.median(arr))
+    std = float(np.std(arr))
+    return (arr - med) / max(std, EPS)
+
+
+def _load_obj_counts_and_embeddings(
+    test_features_npz: Path,
+    avail_ids: list[str],
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """Load per-image predicted object count (rf_soft_obj_count / n_det_025) and L2-ready embeddings."""
+    feat_data = np.load(test_features_npz, allow_pickle=False)
+    feat_ids = [str(x) for x in feat_data["image_ids"].tolist()]
+    id_to_row = {img_id: row_i for row_i, img_id in enumerate(feat_ids)}
+
+    rows = []
+    for img_id in avail_ids:
+        if img_id not in id_to_row:
+            raise KeyError(f"Image '{img_id}' not found in {test_features_npz}")
+        rows.append(id_to_row[img_id])
+    row_idx = np.asarray(rows, dtype=np.int64)
+
+    # Predicted object density (100% label-free; rf_soft_obj_count has r=+0.92 with true box count)
+    obj_counts: np.ndarray | None = None
+    if "feature_names" in feat_data and "X_tabular" in feat_data:
+        fnames = [str(x) for x in feat_data["feature_names"].tolist()]
+        for cand in ("rf_soft_obj_count", "n_det_025", "n_det_050"):
+            if cand in fnames:
+                col_i = fnames.index(cand)
+                obj_counts = np.clip(feat_data["X_tabular"][row_idx, col_i].astype(np.float64), 0.0, None)
+                break
+
+    # Multi-scale backbone + decoder hidden-state embeddings for diversity
+    emb_parts: list[np.ndarray] = []
+    for key in ("emb_p4", "emb_p5", "emb_hs"):
+        if key in feat_data:
+            e = feat_data[key][row_idx].astype(np.float32)
+            e = e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), EPS)
+            emb_parts.append(e)
+    if not emb_parts:
+        raise KeyError(f"No embedding keys (emb_p4/emb_p5/emb_hs) found in {test_features_npz}")
+    emb_cat = np.concatenate(emb_parts, axis=1)
+    return obj_counts, emb_cat
+
+
 def select_candidates(
     avail_ids: list[str],
     avail_scores: np.ndarray,
     n_select: int,
-    strategy: str = "topk",
+    strategy: str = "hybrid",
     seed: int = 42,
     test_features_npz: Path | None = None,
     hybrid_pool_mult: int = 4,
-) -> list[int]:
-    """Return local indices into avail_ids of the n_select chosen images."""
+    density_alpha: float = 0.50,
+) -> tuple[list[int], np.ndarray, np.ndarray | None]:
+    """Return (chosen_local_indices, effective_ranking_scores, pred_obj_counts)."""
     n_avail = len(avail_ids)
     if n_select > n_avail:
-        raise ValueError(f"Requested {n_select} images, but only {n_avail} are available in data/test.")
-
-    order_desc = np.argsort(-avail_scores)
-
-    if strategy == "topk":
-        return [int(i) for i in order_desc[:n_select]]
+        raise ValueError(f"Requested {n_select} images, but only {n_avail} are available in source split.")
 
     if strategy == "random":
         rng = np.random.default_rng(seed)
-        return [int(i) for i in rng.choice(n_avail, size=n_select, replace=False)]
+        chosen = [int(i) for i in rng.choice(n_avail, size=n_select, replace=False)]
+        return chosen, avail_scores, None
+
+    obj_counts: np.ndarray | None = None
+    emb_cat: np.ndarray | None = None
+    if test_features_npz is not None and test_features_npz.is_file():
+        obj_counts, emb_cat = _load_obj_counts_and_embeddings(test_features_npz, avail_ids)
+
+    # Object-density-aware acquisition score:
+    #   z(pred_loss + ucb_kappa * std) + density_alpha * z(log1p(rf_soft_obj_count))
+    # Prevents SetCriterion's per-box loss normalization from over-selecting 1-object images.
+    if density_alpha != 0.0 and obj_counts is not None:
+        eff_scores = _robust_z(avail_scores) + float(density_alpha) * _robust_z(np.log1p(obj_counts))
+    else:
+        eff_scores = np.asarray(avail_scores, dtype=np.float64)
+
+    order_desc = np.argsort(-eff_scores)
+
+    if strategy == "topk":
+        return [int(i) for i in order_desc[:n_select]], eff_scores, obj_counts
 
     if strategy == "hybrid":
-        if test_features_npz is None or not test_features_npz.is_file():
+        if emb_cat is None:
             raise FileNotFoundError(
-                "Strategy 'hybrid' requires --test-features-npz (e.g. data/al_features_test.npz) "
-                "containing emb_p4 and emb_p5."
+                "Strategy 'hybrid' requires --test-features-npz (e.g. data/al_features_rf_detr_pool.npz) "
+                "containing emb_p4, emb_p5 (and optionally emb_hs)."
             )
         pool_size = min(n_avail, max(n_select, n_select * hybrid_pool_mult))
         pool_local = order_desc[:pool_size]
-
-        feat_data = np.load(test_features_npz, allow_pickle=False)
-        feat_ids = [str(x) for x in feat_data["image_ids"].tolist()]
-        id_to_row = {img_id: row_i for row_i, img_id in enumerate(feat_ids)}
-        emb_cat = np.concatenate(
-            [feat_data["emb_p4"].astype(np.float32), feat_data["emb_p5"].astype(np.float32)],
-            axis=1,
-        )
-
-        pool_rows = []
-        for loc_i in pool_local:
-            img_id = avail_ids[int(loc_i)]
-            if img_id not in id_to_row:
-                raise KeyError(f"Image '{img_id}' not found in {test_features_npz}")
-            pool_rows.append(id_to_row[img_id])
-        pool_embs = emb_cat[pool_rows]
-
+        pool_embs = emb_cat[pool_local]
         chosen_in_pool = kcenter_greedy_select(pool_embs, k=n_select, first_idx=0)
-        return [int(pool_local[p_i]) for p_i in chosen_in_pool]
+        return [int(pool_local[p_i]) for p_i in chosen_in_pool], eff_scores, obj_counts
 
     raise ValueError(f"Unknown strategy '{strategy}'. Choose from: topk, hybrid, random.")
 
@@ -233,6 +278,13 @@ def update_data_yaml_counts(data_dir: Path, counts: dict[str, int]) -> None:
             text,
             flags=re.MULTILINE,
         )
+    if "pool" in counts:
+        text = re.sub(
+            r"^(#\s*pool:\s+pool/images).*$",
+            rf"\1  # {counts['pool']} images",
+            text,
+            flags=re.MULTILINE,
+        )
     yaml_path.write_text(text, encoding="utf-8")
 
 
@@ -246,31 +298,52 @@ def clear_yolo_caches(data_dir: Path) -> int:
 
 def count_split_images(data_dir: Path) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for split in ("train", "val", "test"):
+    for split in ("train", "val", "pool", "test"):
         img_dir = data_dir / split / "images"
         if img_dir.is_dir():
             counts[split] = sum(
                 1 for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
             )
-        else:
+        elif split != "pool":
             counts[split] = 0
     return counts
 
 
+def resolve_source_split(data_dir: Path, source_split: str = "auto") -> str:
+    if source_split in ("pool", "test"):
+        return source_split
+    if source_split != "auto":
+        raise ValueError(f"Unknown source_split '{source_split}'. Choose from: auto, pool, test.")
+    pool_img_dir = data_dir / "pool" / "images"
+    if pool_img_dir.is_dir():
+        has_pool_imgs = any(
+            p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in pool_img_dir.iterdir()
+        )
+        if has_pool_imgs:
+            return "pool"
+    return "test"
+
+
+def _count_boxes_in_label(lbl_path: Path) -> int:
+    return sum(1 for line in lbl_path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
 def dispatch_selected_test(
-    predictions_path: Path,
+    predictions_path: Path | None,
     data_dir: Path = Path("data"),
+    source_split: str = "auto",
     n_select: int = 100,
-    val_ratio: float = 0.20,
+    val_ratio: float = 0.0,
     n_train: int | None = None,
     n_val: int | None = None,
     score_col: str = "pred_loss_total",
-    strategy: str = "topk",
+    strategy: str = "hybrid",
     split_mode: str = "stratified",
     seed: int = 42,
     test_features_npz: Path | None = None,
     hybrid_pool_mult: int = 4,
     ucb_kappa: float = 0.0,
+    density_alpha: float = 0.50,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if n_train is not None or n_val is not None:
@@ -285,55 +358,82 @@ def dispatch_selected_test(
         n_val = int(round(n_select * val_ratio))
         n_train = n_select - n_val
 
-    all_ids, all_pred, all_true = load_predictions(
-        predictions_path, score_col=score_col, ucb_kappa=ucb_kappa
-    )
+    resolved_source = resolve_source_split(data_dir, source_split)
+    src_img_dir = data_dir / resolved_source / "images"
+    src_lbl_dir = data_dir / resolved_source / "labels"
+    if not src_img_dir.is_dir() or not src_lbl_dir.is_dir():
+        raise FileNotFoundError(
+            f"Expected {resolved_source}/images and {resolved_source}/labels under {data_dir}"
+        )
 
-    test_img_dir = data_dir / "test" / "images"
-    test_lbl_dir = data_dir / "test" / "labels"
-    if not test_img_dir.is_dir() or not test_lbl_dir.is_dir():
-        raise FileNotFoundError(f"Expected data/test/images and data/test/labels under {data_dir}")
+    history_path = data_dir / "dispatch_history.json"
+    if history_path.is_file():
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+    else:
+        history = {"rounds": []}
+    round_num = len(history["rounds"]) + 1
+    round_seed = int(seed) + round_num
 
-    # Filter to images still present in data/test
+    # Filter to images still present in source split
     avail_ids: list[str] = []
     avail_pred_list: list[float] = []
     avail_true_list: list[float] = []
     avail_files: dict[str, tuple[Path, Path]] = {}
 
-    for img_id, p_val, t_val in zip(all_ids, all_pred, all_true):
-        img_file = find_image_file(test_img_dir, img_id)
-        lbl_file = test_lbl_dir / f"{img_id}.txt"
-        if img_file is not None and lbl_file.is_file():
-            avail_ids.append(img_id)
-            avail_pred_list.append(float(p_val))
-            avail_true_list.append(float(t_val))
-            avail_files[img_id] = (img_file, lbl_file)
+    use_direct_scan = strategy == "random" and (predictions_path is None or not predictions_path.is_file())
+    if use_direct_scan:
+        for img_file in sorted(src_img_dir.iterdir(), key=lambda p: p.name):
+            if not img_file.is_file() or img_file.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            img_id = img_file.stem
+            lbl_file = src_lbl_dir / f"{img_id}.txt"
+            if lbl_file.is_file():
+                avail_ids.append(img_id)
+                avail_pred_list.append(0.0)
+                avail_true_list.append(float("nan"))
+                avail_files[img_id] = (img_file, lbl_file)
+    else:
+        if predictions_path is None:
+            raise ValueError("--predictions is required for non-random strategies.")
+        all_ids, all_pred, all_true = load_predictions(
+            predictions_path, score_col=score_col, ucb_kappa=ucb_kappa
+        )
+        for img_id, p_val, t_val in zip(all_ids, all_pred, all_true):
+            img_file = find_image_file(src_img_dir, img_id)
+            lbl_file = src_lbl_dir / f"{img_id}.txt"
+            if img_file is not None and lbl_file.is_file():
+                avail_ids.append(img_id)
+                avail_pred_list.append(float(p_val))
+                avail_true_list.append(float(t_val))
+                avail_files[img_id] = (img_file, lbl_file)
 
     avail_pred = np.array(avail_pred_list, dtype=np.float64)
     avail_true = np.array(avail_true_list, dtype=np.float64)
 
     counts_before = count_split_images(data_dir)
-    chosen_local = select_candidates(
+    chosen_local, eff_scores, pred_obj_counts = select_candidates(
         avail_ids=avail_ids,
         avail_scores=avail_pred,
         n_select=n_select,
         strategy=strategy,
-        seed=seed,
+        seed=round_seed,
         test_features_npz=test_features_npz,
         hybrid_pool_mult=hybrid_pool_mult,
+        density_alpha=density_alpha,
     )
 
     selected_ids = [avail_ids[i] for i in chosen_local]
     selected_pred = avail_pred[chosen_local]
+    selected_eff = eff_scores[chosen_local]
     selected_true = avail_true[chosen_local]
 
     train_ids, val_ids = split_selected_train_val(
         selected_ids=selected_ids,
-        selected_scores=selected_pred,
+        selected_scores=selected_eff,
         n_train=n_train,
         n_val=n_val,
         split_mode=split_mode,
-        seed=seed,
+        seed=round_seed,
     )
 
     id_to_pred = {img_id: float(sc) for img_id, sc in zip(selected_ids, selected_pred)}
@@ -345,25 +445,49 @@ def dispatch_selected_test(
     sel_true_mean = float(np.mean(selected_true)) if has_true else None
     pool_true_mean = float(np.mean(avail_true)) if has_true else None
 
-    ucb_tag = f" | ucb_kappa={ucb_kappa:.2f}" if ucb_kappa != 0.0 else ""
-    print(f"[dispatch] Strategy={strategy} | split_mode={split_mode} | score={score_col}{ucb_tag} | dry_run={dry_run}")
-    print(f"[dispatch] Available in test: {len(avail_ids)} -> selecting {n_select} ({n_train} train, {n_val} val)")
-    print(
-        f"[dispatch] Mean predicted loss: selected={float(np.mean(selected_pred)):.4f} "
-        f"(train={train_pred_mean:.4f}, val={val_pred_mean:.4f}) vs pool={pool_pred_mean:.4f}"
+    sel_true_boxes = [_count_boxes_in_label(avail_files[img_id][1]) for img_id in selected_ids]
+    sel_boxes_total = int(sum(sel_true_boxes))
+    sel_boxes_mean = float(np.mean(sel_true_boxes)) if sel_true_boxes else 0.0
+    sel_pred_obj_mean = (
+        float(np.mean(pred_obj_counts[chosen_local])) if pred_obj_counts is not None else None
     )
+
+    ucb_tag = f" | ucb_kappa={ucb_kappa:.2f}" if (strategy != "random" and ucb_kappa != 0.0) else ""
+    dens_tag = (
+        f" | density_alpha={density_alpha:.2f}"
+        if (strategy != "random" and density_alpha != 0.0 and pred_obj_counts is not None)
+        else ""
+    )
+    print(
+        f"[dispatch] Source={resolved_source} | Strategy={strategy} | split_mode={split_mode} "
+        f"| score={score_col}{ucb_tag}{dens_tag} | dry_run={dry_run}"
+    )
+    print(
+        f"[dispatch] Available in {resolved_source}: {len(avail_ids)} -> "
+        f"selecting {n_select} ({n_train} train, {n_val} val)"
+    )
+    if not use_direct_scan:
+        print(
+            f"[dispatch] Mean predicted loss: selected={float(np.mean(selected_pred)):.4f} "
+            f"(train={train_pred_mean:.4f}, val={val_pred_mean:.4f}) vs pool={pool_pred_mean:.4f}"
+        )
     if has_true and sel_true_mean is not None and pool_true_mean is not None:
         print(
             f"[dispatch] Mean TRUE loss (benchmark): selected={sel_true_mean:.4f} vs pool={pool_true_mean:.4f} "
             f"(ratio={sel_true_mean / max(pool_true_mean, EPS):.2f}x)"
         )
+    pred_obj_str = f" (pred soft_obj_count={sel_pred_obj_mean:.2f}/img)" if sel_pred_obj_mean is not None else ""
+    print(f"[dispatch] Selected GT boxes: {sel_boxes_total} total ({sel_boxes_mean:.2f} boxes/img){pred_obj_str}")
 
     if dry_run:
         print("[dry-run] No files were moved.")
         return {
             "dry_run": True,
+            "source_split": resolved_source,
             "n_train": n_train,
             "n_val": n_val,
+            "selected_gt_boxes_total": sel_boxes_total,
+            "selected_gt_boxes_mean": sel_boxes_mean,
             "train_ids": train_ids,
             "val_ids": val_ids,
         }
@@ -380,9 +504,9 @@ def dispatch_selected_test(
             dst_img = data_dir / target_split / "images" / src_img.name
             dst_lbl = data_dir / target_split / "labels" / src_lbl.name
             if dst_img.exists() or dst_lbl.exists():
-                raise FileExistsError(f"Destination already contains {img_id} in data/{target_split}")
+                raise FileExistsError(f"Destination already contains {img_id} in {data_dir}/{target_split}")
 
-    # Move images & labels from data/test -> data/train & data/val
+    # Move images & labels from source_split -> train (& val if val_ratio > 0)
     for target_split, id_list in (("train", train_ids), ("val", val_ids)):
         for img_id in id_list:
             src_img, src_lbl = avail_files[img_id]
@@ -393,31 +517,30 @@ def dispatch_selected_test(
     counts_after = count_split_images(data_dir)
     update_data_yaml_counts(data_dir, counts_after)
 
-    # Record dispatch history
-    history_path = data_dir / "dispatch_history.json"
-    if history_path.is_file():
-        history = json.loads(history_path.read_text(encoding="utf-8"))
-    else:
-        history = {"rounds": []}
-
-    round_num = len(history["rounds"]) + 1
     round_record = {
         "round": round_num,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "predictions_file": str(predictions_path.resolve()),
+        "source_split": resolved_source,
+        "predictions_file": str(predictions_path.resolve()) if (predictions_path and predictions_path.is_file()) else None,
         "strategy": strategy,
         "split_mode": split_mode,
         "score_col": score_col,
-        "seed": seed,
+        "ucb_kappa": ucb_kappa,
+        "density_alpha": density_alpha,
+        "hybrid_pool_mult": hybrid_pool_mult,
+        "seed": round_seed,
         "n_selected": n_select,
         "n_added_train": n_train,
         "n_added_val": n_val,
+        "selected_gt_boxes_total": sel_boxes_total,
+        "selected_gt_boxes_mean": sel_boxes_mean,
+        "selected_pred_obj_count_mean": sel_pred_obj_mean,
         "counts_before": counts_before,
         "counts_after": counts_after,
-        "mean_pred_loss_selected": float(np.mean(selected_pred)),
-        "mean_pred_loss_train_added": train_pred_mean,
-        "mean_pred_loss_val_added": val_pred_mean,
-        "mean_pred_loss_pool": pool_pred_mean,
+        "mean_pred_loss_selected": float(np.mean(selected_pred)) if not use_direct_scan else None,
+        "mean_pred_loss_train_added": train_pred_mean if not use_direct_scan else None,
+        "mean_pred_loss_val_added": val_pred_mean if not use_direct_scan else None,
+        "mean_pred_loss_pool": pool_pred_mean if not use_direct_scan else None,
         "mean_true_loss_selected": sel_true_mean,
         "mean_true_loss_pool": pool_true_mean,
         "added_to_train": train_ids,
@@ -426,10 +549,17 @@ def dispatch_selected_test(
     history["rounds"].append(round_record)
     history_path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
 
+    def _fmt_counts(c: dict[str, int]) -> str:
+        parts = [f"train={c['train']}", f"val={c['val']}"]
+        if "pool" in c:
+            parts.append(f"pool={c['pool']}")
+        parts.append(f"test={c['test']}")
+        return ", ".join(parts)
+
     print("\n=== Dispatch Complete ===")
-    print(f"Round:          #{round_num}")
-    print(f"Counts before:  train={counts_before['train']}, val={counts_before['val']}, test={counts_before['test']}")
-    print(f"Counts after:   train={counts_after['train']}, val={counts_after['val']}, test={counts_after['test']}")
+    print(f"Round:          #{round_num} (source={resolved_source})")
+    print(f"Counts before:  {_fmt_counts(counts_before)}")
+    print(f"Counts after:   {_fmt_counts(counts_after)}")
     print(f"Caches cleared: {removed_caches}")
     print(f"History log:    {history_path.resolve()}")
     return round_record
@@ -437,31 +567,38 @@ def dispatch_selected_test(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Select top-N test images from predicted losses and dispatch them into data/train and data/val."
+        description="Select N images from pool (or legacy test) and dispatch them into train (and optionally val)."
     )
     parser.add_argument(
         "--predictions",
         type=Path,
-        default=Path("runs/rf_detr/loss_predictor/test_predictions.npz"),
-        help="Path to test_predictions.npz or test_predictions.csv (default: runs/rf_detr/loss_predictor/test_predictions.npz)",
+        default=None,
+        help="Path to test_predictions.npz or .csv (optional when --strategy random)",
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=Path("data"),
-        help="Dataset directory with train/val/test splits (default: data)",
+        help="Dataset directory with train/val/(pool/)test splits (default: data)",
+    )
+    parser.add_argument(
+        "--source-split",
+        type=str,
+        choices=["auto", "pool", "test"],
+        default="auto",
+        help="Source split to draw images from: 'auto' prefers pool/ when present else test/ (default: auto)",
     )
     parser.add_argument(
         "--n-select",
         type=int,
         default=100,
-        help="Total number of test images to select and dispatch (default: 100)",
+        help="Total number of images to select and dispatch (default: 100)",
     )
     parser.add_argument(
         "--val-ratio",
         type=float,
-        default=0.20,
-        help="Fraction of selected images dispatched to val (default: 0.20 -> 80 train / 20 val)",
+        default=0.0,
+        help="Fraction of selected images dispatched to val (default: 0.0 -> keeps val fixed & unbiased)",
     )
     parser.add_argument(
         "--n-train",
@@ -485,21 +622,21 @@ def main() -> None:
         "--strategy",
         type=str,
         choices=["topk", "hybrid", "random"],
-        default="topk",
-        help="Selection strategy: 'topk' (highest predicted loss), 'hybrid' (top-4x + k-Center diversity), or 'random' (default: topk)",
+        default="hybrid",
+        help="Selection strategy: 'hybrid' (density-weighted top-4x + k-Center diversity), 'topk', or 'random' (default: hybrid)",
     )
     parser.add_argument(
         "--split-mode",
         type=str,
         choices=["stratified", "random"],
         default="stratified",
-        help="How to divide selected images between train and val (default: stratified by predicted loss)",
+        help="How to divide selected images between train and val when val-ratio > 0 (default: stratified)",
     )
     parser.add_argument(
         "--test-features-npz",
         type=Path,
         default=None,
-        help="Path to test features .npz (required only for --strategy hybrid)",
+        help="Path to pool/test features .npz (used for --density-alpha and required for --strategy hybrid)",
     )
     parser.add_argument(
         "--hybrid-pool-mult",
@@ -513,6 +650,15 @@ def main() -> None:
         default=0.0,
         help="Optional UCB exploration bonus: rank by pred_score + kappa * pred_score_std (default: 0.0; try 0.5)",
     )
+    parser.add_argument(
+        "--density-alpha",
+        type=float,
+        default=0.50,
+        help=(
+            "Weight on z(log1p(rf_soft_obj_count)) added to z(pred_loss_ucb) to counteract "
+            "per-box loss normalization bias toward 1-object images (0.0 disables; default: 0.50)"
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument(
         "--dry-run",
@@ -521,9 +667,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    pred_path = args.predictions
+    if pred_path is None and args.strategy != "random":
+        pred_path = Path("runs/rf_detr/loss_predictor/test_predictions.npz")
+
     dispatch_selected_test(
-        predictions_path=args.predictions,
+        predictions_path=pred_path,
         data_dir=args.data_dir,
+        source_split=args.source_split,
         n_select=args.n_select,
         val_ratio=args.val_ratio,
         n_train=args.n_train,
@@ -535,6 +686,7 @@ def main() -> None:
         test_features_npz=args.test_features_npz,
         hybrid_pool_mult=args.hybrid_pool_mult,
         ucb_kappa=args.ucb_kappa,
+        density_alpha=args.density_alpha,
         dry_run=args.dry_run,
     )
 

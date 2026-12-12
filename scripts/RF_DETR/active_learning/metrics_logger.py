@@ -523,6 +523,17 @@ def update_or_append_predictor_metrics(
                 match_idx = idx
                 break
 
+    # In 4-split frozen-test mode, inference logs frozen test_eval.npz while the loss predictor
+    # scores the separate pool.npz; attach predictor metrics cleanly to the latest pending row.
+    if match_idx is None and rows:
+        last_row = rows[-1]
+        last_has_pred = bool(
+            last_row.get("predictor_test_spearman_total", "").strip()
+            or last_row.get("predictor_oof_spearman_total", "").strip()
+        )
+        if not last_has_pred:
+            match_idx = len(rows) - 1
+
     if match_idx is not None:
         target_row = rows[match_idx]
         already_has_pred = bool(

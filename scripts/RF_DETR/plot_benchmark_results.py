@@ -363,8 +363,8 @@ def plot_predictor_diagnostics(
     plt.close(fig)
 
 
-def _parse_epoch_metrics(csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract per-epoch (epochs, val_ema_map50_95, train_loss, train_lr) from RF-DETR metrics.csv."""
+def _parse_epoch_metrics(csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract per-epoch (epochs, val_ema_map50_95, train_loss, val_loss, train_lr) from RF-DETR metrics.csv."""
     rows = _read_csv_rows(csv_path)
     by_ep: dict[int, dict[str, float]] = {}
     for r in rows:
@@ -377,6 +377,7 @@ def _parse_epoch_metrics(csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.nda
             ("val/ema_mAP_50_95", "val_map"),
             ("val/mAP_50_95", "val_map_raw"),
             ("train/loss", "train_loss"),
+            ("val/loss", "val_loss"),
             ("train/lr", "train_lr"),
         ]:
             v = _safe_float(r.get(col))
@@ -385,12 +386,13 @@ def _parse_epoch_metrics(csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.nda
     eps = sorted(by_ep.keys())
     if not eps:
         empty = np.array([], dtype=np.float64)
-        return empty, empty, empty, empty
+        return empty, empty, empty, empty, empty
     ep_arr = np.array(eps, dtype=np.float64)
     val_map = np.array([by_ep[e].get("val_map", by_ep[e].get("val_map_raw", float("nan"))) * 100.0 for e in eps], dtype=np.float64)
     tr_loss = np.array([by_ep[e].get("train_loss", float("nan")) for e in eps], dtype=np.float64)
+    va_loss = np.array([by_ep[e].get("val_loss", float("nan")) for e in eps], dtype=np.float64)
     tr_lr = np.array([by_ep[e].get("train_lr", float("nan")) for e in eps], dtype=np.float64)
-    return ep_arr, val_map, tr_loss, tr_lr
+    return ep_arr, val_map, tr_loss, va_loss, tr_lr
 
 
 def _discover_cycle_metric_files(train_dir: Path | None) -> list[tuple[int, Path]]:
@@ -427,25 +429,36 @@ def plot_training_convergence(
     cmap = plt.get_cmap("viridis")
     max_c = max([c for c, _ in al_files + rn_files], default=1)
 
-    fig, axes = plt.subplots(1, 3, figsize=(17.0, 5.2), dpi=160)
-    ax_val, ax_loss, ax_lr = axes
+    al_parsed = [(c, *_parse_epoch_metrics(p)) for c, p in al_files]
+    rn_parsed = [(c, *_parse_epoch_metrics(p)) for c, p in rn_files]
+    has_val_loss = any(np.any(np.isfinite(vl)) for _, ep, _, _, vl, _ in al_parsed + rn_parsed if ep.size > 0)
 
-    for c, p in al_files:
-        ep, vm, tl, lr = _parse_epoch_metrics(p)
+    if has_val_loss:
+        fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.0), dpi=160)
+        ax_val, ax_vloss, ax_loss, ax_lr = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+    else:
+        fig, axes = plt.subplots(1, 3, figsize=(17.0, 5.2), dpi=160)
+        ax_val, ax_loss, ax_lr = axes
+        ax_vloss = None
+
+    for c, ep, vm, tl, vl, lr in al_parsed:
         if ep.size == 0:
             continue
         col = cmap(0.15 + 0.75 * (c - 1) / max(1, max_c - 1)) if max_c > 1 else "#6d28d9"
         ax_val.plot(ep, vm, color=col, linewidth=2.1, label=f"AL C{c} (max {np.nanmax(vm):.1f}%)")
+        if ax_vloss is not None and np.any(np.isfinite(vl)):
+            ax_vloss.plot(ep, vl, color=col, linewidth=2.1, label=f"AL C{c} (min {np.nanmin(vl):.3f})")
         ax_loss.plot(ep, tl, color=col, linewidth=1.9, label=f"AL C{c}")
         if np.any(np.isfinite(lr)):
             ax_lr.plot(ep, lr, color=col, linewidth=1.7, label=f"AL C{c}")
 
-    for c, p in rn_files:
-        ep, vm, tl, _ = _parse_epoch_metrics(p)
+    for c, ep, vm, tl, vl, _ in rn_parsed:
         if ep.size == 0:
             continue
         col = cmap(0.15 + 0.75 * (c - 1) / max(1, max_c - 1)) if max_c > 1 else "#64748b"
         ax_val.plot(ep, vm, color=col, linestyle="--", linewidth=1.5, alpha=0.72, label=f"RND C{c} (max {np.nanmax(vm):.1f}%)")
+        if ax_vloss is not None and np.any(np.isfinite(vl)):
+            ax_vloss.plot(ep, vl, color=col, linestyle="--", linewidth=1.5, alpha=0.72, label=f"RND C{c} (min {np.nanmin(vl):.3f})")
         ax_loss.plot(ep, tl, color=col, linestyle="--", linewidth=1.3, alpha=0.65)
 
     ax_val.set_title("Validation EMA mAP50-95 par époque", fontsize=11.0, fontweight="bold")
@@ -453,6 +466,13 @@ def plot_training_convergence(
     ax_val.set_ylabel("val/ema_mAP_50_95 (%)")
     ax_val.grid(True, alpha=0.3)
     ax_val.legend(loc="lower right", fontsize=7.6)
+
+    if ax_vloss is not None:
+        ax_vloss.set_title("Validation Loss Totale (critère best checkpoint)", fontsize=11.0, fontweight="bold")
+        ax_vloss.set_xlabel("Époque")
+        ax_vloss.set_ylabel("val/loss (↓)")
+        ax_vloss.grid(True, alpha=0.3)
+        ax_vloss.legend(loc="upper right", fontsize=7.6)
 
     ax_loss.set_title("Train Loss RF-DETR par époque", fontsize=11.0, fontweight="bold")
     ax_loss.set_xlabel("Époque")

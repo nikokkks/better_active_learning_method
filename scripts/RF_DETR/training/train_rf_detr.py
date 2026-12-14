@@ -2,9 +2,10 @@
 """Train RF-DETR on the train/val split in data/ and save the best epoch checkpoint.
 
 RF-DETR natively reads the Ultralytics YOLO dataset layout (`data/data.yaml` +
-`data/{train,val}/{images,labels}`), evaluates validation mAP50-95 after each epoch,
-tracks both live and EMA weights, and saves `checkpoint_best_total.pth` corresponding
-to the overall best validation mAP50-95 checkpoint.
+`data/{train,val}/{images,labels}`), evaluates validation loss (`val/loss`) and
+validation mAP50-95 after each epoch, tracks EMA weights, and saves
+`checkpoint_best_total.pth` corresponding to the best epoch according to
+`--best-model-metric` (default: `val_loss`, minimum total validation loss).
 
 Supports full optimization tuning: cosine/step LR schedules, linear warmup, layer-wise
 ViT LR decay, weight decay, stochastic depth (`drop_path`), EMA decay/tau, longer
@@ -14,20 +15,22 @@ augmentation presets (`default`, `light`, `medium`, `medium_no_erase`, `strong`)
 Usage:
     python scripts/RF_DETR/training/train_rf_detr.py
     python scripts/RF_DETR/training/train_rf_detr.py --model nano --epochs 100 --patience 35 \\
-        --lr 8e-5 --lr-encoder 1.2e-4 --weight-decay 1e-3 --lr-scheduler cosine \\
-        --warmup-epochs 3 --drop-path 0.1 --aug-preset medium --seed 42
+        --best-model-metric val_loss --lr 3.2e-4 --lr-encoder 4.0e-4 --weight-decay 5e-4 \\
+        --lr-scheduler cosine --warmup-epochs 3 --drop-path 0.05 --aug-preset light --seed 42
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import csv
 import json
+import math
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # Ensure sibling import of tv_augmentations works regardless of CWD
 _THIS_DIR = Path(__file__).resolve().parent
@@ -45,13 +48,241 @@ MODEL_REGISTRY = {
     "large": "RFDETRLarge",
 }
 
+VALID_BEST_MODEL_METRICS = ("val_loss", "map", "mar")
 
-def parse_best_epoch(metrics_csv: Path) -> dict[str, Any]:
-    """Read PyTorch Lightning / RF-DETR metrics.csv and identify the best epoch by mAP50-95."""
+
+@contextmanager
+def patched_val_loss_selection(enabled: bool = True) -> Iterator[None]:
+    """Patch RF-DETR's trainer builder so best checkpoint & early stopping minimize total `val/loss`.
+
+    RF-DETR natively computes total weighted validation loss (`val/loss` = box + cls + giou + aux + enc)
+    on the active evaluation model (EMA weights by default when `use_ema=True` and `eval_base_model=False`)
+    whenever `compute_val_loss=True`, but its built-in `BestModelCallback` and `RFDETREarlyStopping` only
+    support `mode='max'` on `map`/`mar`. This context manager swaps those two callbacks for exact `mode='min'`
+    counterparts monitoring `val/loss` while preserving identical `.pth` checkpoint payloads.
+    """
+    if not enabled:
+        yield
+        return
+
+    import torch
+    from pytorch_lightning.callbacks import EarlyStopping
+    from pytorch_lightning.trainer.states import TrainerFn
+    import rfdetr.training as rf_training
+    import rfdetr.training.trainer as rf_trainer_mod
+    from rfdetr.training.callbacks.best_model import BestModelCallback, RFDETREarlyStopping
+    from rfdetr.utilities.state_dict import strip_checkpoint
+
+    class ValLossBestModelCallback(BestModelCallback):
+        """Drop-in BestModelCallback selecting the checkpoint with minimum total `val/loss`."""
+
+        def __init__(self, orig: BestModelCallback) -> None:
+            super().__init__(
+                output_dir=str(orig._output_dir),
+                monitor_regular="val/loss",
+                monitor_ema="val/loss" if orig._monitor_ema is not None else None,
+                run_test=orig._run_test,
+                skip_best_epochs=orig._skip_best_epochs,
+                smooth_alpha=orig._smooth_alpha,
+                evaluates_base_model=orig._evaluates_base_model,
+                min_class_support=0,
+            )
+            self.mode = "min"
+            self._best_ema_loss: float = float("inf")
+            self._best_regular_loss: float = float("inf")
+            self._best_raw_regular_loss: float = float("inf")
+            self._best_ema_epoch: int | None = None
+            self._best_regular_epoch: int | None = None
+            self._smoothed_val_loss: float | None = None
+
+        def state_dict(self) -> dict[str, Any]:
+            state = super().state_dict()
+            state["_best_ema_loss"] = self._best_ema_loss
+            state["_best_regular_loss"] = self._best_regular_loss
+            state["_best_raw_regular_loss"] = self._best_raw_regular_loss
+            state["_smoothed_val_loss"] = self._smoothed_val_loss
+            return state
+
+        def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+            state = dict(state_dict)
+            for attr, default in (
+                ("_best_ema_loss", float("inf")),
+                ("_best_regular_loss", float("inf")),
+                ("_best_raw_regular_loss", float("inf")),
+            ):
+                val = state.pop(attr, default)
+                setattr(self, attr, float(val) if isinstance(val, (int, float)) and math.isfinite(val) else default)
+            sm = state.pop("_smoothed_val_loss", None)
+            self._smoothed_val_loss = float(sm) if isinstance(sm, (int, float)) and math.isfinite(sm) else None
+            super().load_state_dict(state)
+
+        def on_validation_end(self, trainer: Any, pl_module: Any) -> None:
+            if getattr(trainer, "fast_dev_run") or trainer.state.fn != TrainerFn.FITTING or trainer.sanity_checking:
+                return
+            self._current_pl_module = pl_module
+
+            val_loss_t = trainer.callback_metrics.get("val/loss")
+            if val_loss_t is None:
+                return
+            raw_loss = float(val_loss_t.item()) if torch.is_tensor(val_loss_t) else float(val_loss_t)
+            if not math.isfinite(raw_loss):
+                return
+
+            if self._smooth_alpha > 0.0:
+                self._smoothed_val_loss = (
+                    raw_loss
+                    if self._smoothed_val_loss is None
+                    else self._smooth_alpha * self._smoothed_val_loss + (1.0 - self._smooth_alpha) * raw_loss
+                )
+                score_loss = self._smoothed_val_loss
+            else:
+                score_loss = raw_loss
+
+            if trainer.current_epoch < self._skip_best_epochs:
+                return
+            if not trainer.is_global_zero:
+                return
+
+            # When EMA is active and eval_base_model=False (default), validation_step evaluates EMA weights.
+            if self._monitor_ema is not None and not self._evaluates_base_model:
+                if score_loss < self._best_ema_loss:
+                    self._best_ema_loss = score_loss
+                    self._best_ema_epoch = int(trainer.current_epoch)
+                    self.best_model_score = torch.tensor(raw_loss)
+                    self._output_dir.mkdir(parents=True, exist_ok=True)
+                    ema_state_dict = self._get_ema_model_state_dict(trainer, pl_module)
+                    self._write_ema_checkpoint(
+                        trainer, pl_module, ema_state_dict, self._output_dir / "checkpoint_best_ema.pth"
+                    )
+                    print(
+                        f"[val_loss ckpt] Best EMA val/loss improved to {raw_loss:.4f} "
+                        f"(epoch {trainer.current_epoch}) -> checkpoint_best_ema.pth"
+                    )
+                return
+
+            # Fallback when base/live weights are evaluated in validation_step (use_ema=False or eval_base_model=True)
+            if score_loss < self._best_regular_loss:
+                self._best_regular_loss = score_loss
+                self._best_raw_regular_loss = raw_loss
+                self._best_regular_epoch = int(trainer.current_epoch)
+                self.best_model_score = torch.tensor(raw_loss)
+                reg_path = self._output_dir / "checkpoint_best_regular.pth"
+                self.best_model_path = str(reg_path)
+                self._save_checkpoint(trainer, str(reg_path))
+                print(
+                    f"[val_loss ckpt] Best regular val/loss improved to {raw_loss:.4f} "
+                    f"(epoch {trainer.current_epoch}) -> checkpoint_best_regular.pth"
+                )
+
+        def _promote_best_total(self, trainer: Any, pl_module: Any, total_path: Path) -> tuple[bool, bool]:
+            ema_path = self._output_dir / "checkpoint_best_ema.pth"
+            ema_state_dict: dict[str, Any] | None = None
+            if self._monitor_ema is not None:
+                self._output_dir.mkdir(parents=True, exist_ok=True)
+                ema_state_dict = self._get_ema_model_state_dict(trainer, pl_module)
+                if not math.isfinite(self._best_ema_loss) or not ema_path.exists():
+                    self._write_ema_checkpoint(trainer, pl_module, ema_state_dict, ema_path)
+                    print(f"[val_loss ckpt] Backfilled final EMA weights as {ema_path.name}")
+
+            regular_path = Path(self.best_model_path) if self.best_model_path else None
+            best_is_ema = self._monitor_ema is not None and (
+                not self._evaluates_base_model or self._best_ema_loss < self._best_raw_regular_loss
+            )
+            chose_ema = best_is_ema and ema_path.exists()
+            best_path = ema_path if chose_ema else regular_path
+            best_loss_val = self._best_ema_loss if chose_ema else self._best_raw_regular_loss
+            best_epoch_val = self._best_ema_epoch if chose_ema else self._best_regular_epoch
+
+            promoted = False
+            if best_path is not None and best_path.exists():
+                shutil.copy2(best_path, total_path)
+                extra_meta: dict[str, Any] = {
+                    "best_total_source": "ema" if chose_ema else "regular",
+                    "best_model_metric": "val/loss",
+                }
+                if math.isfinite(best_loss_val):
+                    extra_meta["best_val_loss"] = float(best_loss_val)
+                strip_checkpoint(total_path, extra_metadata=extra_meta)
+                promoted = True
+                loss_str = f"{best_loss_val:.4f}" if math.isfinite(best_loss_val) else "N/A"
+                print(
+                    f"[val_loss ckpt] Best total checkpoint saved from {'EMA' if chose_ema else 'regular'} "
+                    f"(val/loss={loss_str}, epoch={best_epoch_val})"
+                )
+
+            if self._monitor_ema is not None and ema_state_dict is not None:
+                self._write_ema_checkpoint(trainer, pl_module, ema_state_dict, self._output_dir / "last_ema.pth")
+            return promoted, chose_ema
+
+    class ValLossEarlyStopping(EarlyStopping):
+        """Early stopping callback monitoring minimum total `val/loss` with optional skip_best_epochs."""
+
+        def __init__(self, orig: RFDETREarlyStopping) -> None:
+            super().__init__(
+                monitor="val/loss",
+                mode="min",
+                patience=int(orig.patience),
+                min_delta=abs(float(orig.min_delta)),
+                check_on_train_epoch_end=False,
+                verbose=bool(orig.verbose),
+                check_finite=True,
+                strict=False,
+                log_rank_zero_only=True,
+            )
+            self._skip_best_epochs = int(getattr(orig, "_skip_best_epochs", 0))
+
+        def on_validation_end(self, trainer: Any, pl_module: Any) -> None:
+            if trainer.current_epoch < self._skip_best_epochs:
+                return
+            if "val/loss" not in trainer.callback_metrics:
+                return
+            super().on_validation_end(trainer, pl_module)
+
+    orig_build_trainer = rf_trainer_mod.build_trainer
+
+    def _wrapped_build_trainer(*args: Any, **kwargs: Any) -> Any:
+        trainer = orig_build_trainer(*args, **kwargs)
+        new_callbacks = []
+        swapped_best = False
+        swapped_es = False
+        for cb in trainer.callbacks:
+            if isinstance(cb, BestModelCallback) and not isinstance(cb, ValLossBestModelCallback):
+                new_callbacks.append(ValLossBestModelCallback(cb))
+                swapped_best = True
+            elif isinstance(cb, RFDETREarlyStopping):
+                new_callbacks.append(ValLossEarlyStopping(cb))
+                swapped_es = True
+            else:
+                new_callbacks.append(cb)
+        if swapped_best or swapped_es:
+            trainer.callbacks = new_callbacks
+            print(
+                f"[val_loss ckpt] Enabled total val/loss (mode=min) monitoring "
+                f"(best_ckpt={swapped_best}, early_stopping={swapped_es})"
+            )
+        return trainer
+
+    rf_trainer_mod.build_trainer = _wrapped_build_trainer
+    rf_training.build_trainer = _wrapped_build_trainer
+    try:
+        yield
+    finally:
+        rf_trainer_mod.build_trainer = orig_build_trainer
+        rf_training.build_trainer = orig_build_trainer
+
+
+def parse_best_epoch(metrics_csv: Path, best_model_metric: str = "val_loss") -> dict[str, Any]:
+    """Read PyTorch Lightning / RF-DETR metrics.csv and identify the best epoch.
+
+    When `best_model_metric == 'val_loss'`, picks the epoch with the minimum total
+    validation loss (`val/loss`). Otherwise maximizes `val/ema_mAP_50_95` (or `val/ema_mAR`).
+    Rows sharing the same epoch index (val row + train row in PTL CSVLogger) are merged first.
+    """
     if not metrics_csv.is_file():
         return {}
 
-    rows: list[dict[str, float]] = []
+    merged_by_epoch: dict[int, dict[str, float]] = {}
+    fallback_rows: list[dict[str, float]] = []
     with metrics_csv.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for raw_row in reader:
@@ -67,23 +298,35 @@ def parse_best_epoch(metrics_csv: Path) -> dict[str, Any]:
                     cleaned[k] = float(v)
                 except ValueError:
                     continue
-            if cleaned:
-                rows.append(cleaned)
+            if not cleaned:
+                continue
+            if "epoch" in cleaned:
+                ep = int(cleaned["epoch"])
+                merged_by_epoch.setdefault(ep, {}).update(cleaned)
+            else:
+                fallback_rows.append(cleaned)
 
+    rows = [merged_by_epoch[ep] for ep in sorted(merged_by_epoch)] if merged_by_epoch else fallback_rows
     if not rows:
         return {}
 
-    preferred_keys = [
-        "val/ema_mAP_50_95",
-        "val/mAP_50_95",
-        "val/ema_map",
-        "val/map",
-    ]
+    mode_key = best_model_metric.strip().lower()
+    use_min = False
     metric_key = ""
-    for cand in preferred_keys:
-        if any(cand in r for r in rows):
-            metric_key = cand
-            break
+
+    if mode_key == "val_loss" and any("val/loss" in r for r in rows):
+        metric_key = "val/loss"
+        use_min = True
+    elif mode_key == "mar":
+        for cand in ("val/ema_mAR", "val/mAR"):
+            if any(cand in r for r in rows):
+                metric_key = cand
+                break
+    if not metric_key:
+        for cand in ("val/ema_mAP_50_95", "val/mAP_50_95", "val/ema_map", "val/map"):
+            if any(cand in r for r in rows):
+                metric_key = cand
+                break
     if not metric_key:
         all_keys = {k for r in rows for k in r}
         candidates = sorted(k for k in all_keys if "map" in k.lower() and "val" in k.lower())
@@ -92,12 +335,19 @@ def parse_best_epoch(metrics_csv: Path) -> dict[str, Any]:
     if not metric_key:
         return {}
 
-    valid_rows = [r for r in rows if metric_key in r]
+    valid_rows = [r for r in rows if metric_key in r and math.isfinite(r[metric_key])]
     if not valid_rows:
         return {}
 
-    best_row = max(valid_rows, key=lambda r: r.get(metric_key, float("-inf")))
-    prefix = "val/ema_" if "ema_" in metric_key else "val/"
+    best_row = (
+        min(valid_rows, key=lambda r: r.get(metric_key, float("inf")))
+        if use_min
+        else max(valid_rows, key=lambda r: r.get(metric_key, float("-inf")))
+    )
+
+    has_ema_map = "val/ema_mAP_50_95" in best_row
+    prefix = "val/ema_" if has_ema_map else "val/"
+    map50_95 = best_row.get(f"{prefix}mAP_50_95") or best_row.get("val/mAP_50_95")
     map50 = best_row.get(f"{prefix}mAP_50") or best_row.get("val/mAP_50")
     map75 = best_row.get(f"{prefix}mAP_75") or best_row.get("val/mAP_75")
     mar = best_row.get(f"{prefix}mAR") or best_row.get("val/mAR")
@@ -108,8 +358,13 @@ def parse_best_epoch(metrics_csv: Path) -> dict[str, Any]:
     epochs_seen = [int(r["epoch"]) for r in valid_rows if "epoch" in r]
     return {
         "selection_metric": metric_key,
+        "selection_mode": "min" if use_min else "max",
         "best_epoch": int(best_row["epoch"]) if "epoch" in best_row else None,
-        "mAP50-95": best_row.get(metric_key),
+        "val_loss": best_row.get("val/loss"),
+        "val_loss_ce": best_row.get("val/loss_ce"),
+        "val_loss_bbox": best_row.get("val/loss_bbox"),
+        "val_loss_giou": best_row.get("val/loss_giou"),
+        "mAP50-95": map50_95,
         "mAP50": map50,
         "mAP75": map75,
         "mAR": mar,
@@ -184,6 +439,7 @@ def train_rf_detr(
     patience: int = 15,
     min_delta: float = 0.001,
     smooth_alpha: float = 0.0,
+    best_model_metric: str = "val_loss",
     aug_preset: str = "default",
     erasing_p: float | None = None,
     scale_jitter: bool = True,
@@ -222,10 +478,17 @@ def train_rf_detr(
         save_dir = (project / f"{name}{idx}").resolve()
     save_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clear stale metrics.csv when overwriting an existing run dir so parse_best_epoch is exact
-    stale_metrics = save_dir / "metrics.csv"
-    if exist_ok and stale_metrics.is_file():
-        stale_metrics.unlink()
+    # Clear stale metrics.csv and previous best checkpoints when overwriting an existing run dir
+    if exist_ok:
+        for stale_name in (
+            "metrics.csv",
+            "checkpoint_best_total.pth",
+            "checkpoint_best_ema.pth",
+            "checkpoint_best_regular.pth",
+        ):
+            stale_p = save_dir / stale_name
+            if stale_p.is_file():
+                stale_p.unlink()
 
     norm_device = _normalize_device_arg(device)
     model, model_cls_name = _instantiate_rfdetr(model_spec, device=norm_device, resolution=imgsz)
@@ -236,6 +499,16 @@ def train_rf_detr(
         sched_kwargs["min_factor"] = float(lr_min_factor)
     elif lr_scheduler.strip().lower() == "step":
         sched_kwargs["lr_drop"] = int(lr_drop)
+
+    metric_mode = best_model_metric.strip().lower()
+    if metric_mode not in VALID_BEST_MODEL_METRICS:
+        raise ValueError(
+            f"Unsupported --best-model-metric '{best_model_metric}'. "
+            f"Choose one of {list(VALID_BEST_MODEL_METRICS)}."
+        )
+    # RF-DETR's TrainConfig.best_model_metric accepts only 'map' | 'mar'; when 'val_loss' is requested,
+    # patched_val_loss_selection swaps BestModelCallback & EarlyStopping to minimize total val/loss.
+    rfdetr_native_metric = "mar" if metric_mode == "mar" else "map"
 
     train_kwargs: dict[str, Any] = {
         "dataset_dir": str(dataset_dir),
@@ -262,7 +535,8 @@ def train_rf_detr(
         "num_workers": workers,
         "seed": seed,
         "use_ema": True,
-        "best_model_metric": "map",
+        "compute_val_loss": True,
+        "best_model_metric": rfdetr_native_metric,
         "smooth_alpha": smooth_alpha,
         "early_stopping": patience > 0,
         "early_stopping_patience": max(1, patience),
@@ -289,12 +563,16 @@ def train_rf_detr(
         f"epochs={epochs} | batch={batch}x{grad_accum_steps} | "
         f"lr={lr} (enc={lr_encoder}, sched={lr_scheduler}, warmup={warmup_epochs}) | "
         f"wd={weight_decay} | drop_path={drop_path} | ema={ema_decay}/{ema_tau} | "
-        f"aug={aug_preset} (erase={erasing_p}) | patience={patience} (min_delta={min_delta}) | "
+        f"aug={aug_preset} (erase={erasing_p}) | best_metric={metric_mode} | "
+        f"patience={patience} (min_delta={min_delta}) | "
         f"seed={seed} | data={dataset_dir} | out={save_dir}"
     )
 
     t0 = time.perf_counter()
-    with patched_rfdetr_augmentations(preset=aug_preset, erasing_p=erasing_p):
+    with (
+        patched_rfdetr_augmentations(preset=aug_preset, erasing_p=erasing_p),
+        patched_val_loss_selection(enabled=(metric_mode == "val_loss")),
+    ):
         model.train(**train_kwargs)
     train_time_sec = time.perf_counter() - t0
 
@@ -321,7 +599,7 @@ def train_rf_detr(
         best_out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(best_src, best_out)
 
-    best_info = parse_best_epoch(save_dir / "metrics.csv")
+    best_info = parse_best_epoch(save_dir / "metrics.csv", best_model_metric=metric_mode)
     split_info_path = data_yaml.parent / "split_info.json"
     split_info = (
         json.loads(split_info_path.read_text(encoding="utf-8"))
@@ -360,6 +638,7 @@ def train_rf_detr(
             "patience": patience,
             "min_delta": min_delta,
             "smooth_alpha": smooth_alpha,
+            "best_model_metric": metric_mode,
             "aug_preset": aug_preset,
             "erasing_p": erasing_p,
             "scale_jitter": scale_jitter,
@@ -381,17 +660,26 @@ def train_rf_detr(
     if best_out is not None:
         print(f"Copied best:   {best_out.resolve()}")
     if best_info:
+        val_loss = best_info.get("val_loss")
         map50_95 = best_info.get("mAP50-95")
         map50 = best_info.get("mAP50")
         map75 = best_info.get("mAP75")
+        val_loss_str = f"{val_loss:.4f}" if isinstance(val_loss, (int, float)) else "N/A"
         map50_95_str = f"{map50_95:.4f}" if isinstance(map50_95, (int, float)) else "N/A"
         map50_str = f"{map50:.4f}" if isinstance(map50, (int, float)) else "N/A"
         map75_str = f"{map75:.4f}" if isinstance(map75, (int, float)) else "N/A"
-        print(
-            f"Best epoch:    {best_info.get('best_epoch')} / {best_info.get('total_epochs_run')} "
-            f"({best_info.get('selection_metric')} = {map50_95_str}, "
-            f"mAP50 = {map50_str}, mAP75 = {map75_str})"
-        )
+        if best_info.get("selection_metric") == "val/loss":
+            print(
+                f"Best epoch:    {best_info.get('best_epoch')} / {best_info.get('total_epochs_run')} "
+                f"(val/loss = {val_loss_str} [min], mAP50-95 = {map50_95_str}, "
+                f"mAP50 = {map50_str}, mAP75 = {map75_str})"
+            )
+        else:
+            print(
+                f"Best epoch:    {best_info.get('best_epoch')} / {best_info.get('total_epochs_run')} "
+                f"({best_info.get('selection_metric')} = {map50_95_str}, val/loss = {val_loss_str}, "
+                f"mAP50 = {map50_str}, mAP75 = {map75_str})"
+            )
     print(f"Summary JSON:  {summary_path.resolve()}")
 
     return best_pt
@@ -399,7 +687,7 @@ def train_rf_detr(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train RF-DETR on data/train & data/val and save the best epoch by mAP50-95."
+        description="Train RF-DETR on data/train & data/val and save the best epoch checkpoint."
     )
     parser.add_argument(
         "--data",
@@ -505,19 +793,26 @@ def main() -> None:
         "--patience",
         type=int,
         default=15,
-        help="Early stopping patience in epochs without mAP improvement; 0 disables (default: 15)",
+        help="Early stopping patience in epochs without improvement on --best-model-metric; 0 disables (default: 15)",
     )
     parser.add_argument(
         "--min-delta",
         type=float,
         default=0.001,
-        help="Minimum mAP50-95 improvement to reset early stopping (default: 0.001)",
+        help="Minimum improvement on --best-model-metric to reset early stopping (default: 0.001)",
     )
     parser.add_argument(
         "--smooth-alpha",
         type=float,
         default=0.0,
-        help="Optional EMA smoothing factor on val mAP for best-checkpoint tracking (default: 0.0)",
+        help="Optional EMA smoothing factor on monitored validation metric for best-checkpoint tracking (default: 0.0)",
+    )
+    parser.add_argument(
+        "--best-model-metric",
+        type=str,
+        default="val_loss",
+        choices=list(VALID_BEST_MODEL_METRICS),
+        help="Validation criterion for best checkpoint & early stopping: val_loss (min total val/loss, default) | map | mar",
     )
     parser.add_argument(
         "--aug-preset",
@@ -610,6 +905,7 @@ def main() -> None:
         patience=args.patience,
         min_delta=args.min_delta,
         smooth_alpha=args.smooth_alpha,
+        best_model_metric=args.best_model_metric,
         aug_preset=args.aug_preset,
         erasing_p=args.erasing_p,
         scale_jitter=not args.no_scale_jitter,

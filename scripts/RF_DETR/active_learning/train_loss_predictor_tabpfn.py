@@ -1841,6 +1841,35 @@ def train_and_evaluate_tabpfn(
         window=ma_window,
     )
 
+    # High-contrast 2x2 Predicted vs True Loss diagnostic (decile staircase, rank heatmap, 2D hexbin, KDE separation)
+    try:
+        from plot_pred_vs_true_loss import plot_pred_vs_true_loss_highlight
+
+        if te is not None and has_test_labels and te_pred_mat is not None:
+            plot_pred_vs_true_loss_highlight(
+                y_true=te["y_mat"][:, 0],
+                y_pred=te_pred_mat[:, 0],
+                out_path=out_dir / "pred_vs_true_loss_highlight.png",
+                q10=te_total_out.get("q10") if te_total_out else None,
+                q90=te_total_out.get("q90") if te_total_out else None,
+                model_label=model_label,
+                split_label="Test / Pool (non vu)",
+                top_k=100,
+            )
+        if ex is not None and ex_pred_mat is not None and np.any(np.isfinite(ex["y_mat"][:, 0])):
+            plot_pred_vs_true_loss_highlight(
+                y_true=ex["y_mat"][:, 0],
+                y_pred=ex_pred_mat[:, 0],
+                out_path=out_dir / "pred_vs_true_loss_highlight_extra_eval.png",
+                q10=ex_total_out.get("q10") if ex_total_out else None,
+                q90=ex_total_out.get("q90") if ex_total_out else None,
+                model_label=model_label,
+                split_label="Frozen Test (éval indépendante)",
+                top_k=100,
+            )
+    except Exception as exc:
+        print(f"[warn] Could not generate high-contrast pred_vs_true_loss_highlight plot: {exc}")
+
     tv_full_metrics = compute_prediction_metrics(
         y_true=tv["y_mat"][:, 0],
         y_pred=tv_pred_mat[:, 0],

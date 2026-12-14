@@ -1,25 +1,23 @@
 #!/usr/bin/env bash
-# Benchmark automatisé : Active Learning (Shift-Proof ENS_C_LSE + Hybrid) vs Random Baseline (RF-DETR)
+# Benchmark automatisé : Active Learning (ENS_Tail3_LSE15 + 382 feats ABCGFH+sharpD + Hybrid) vs Random Baseline (RF-DETR)
 #
 # Modes disponibles :
-#   --mode fresh   (défaut) : Crée 2 splits 4-way strictement identiques (train/val/pool/test gelé, seed=42),
-#                             puis enchaîne N cycles Active Learning (défaut: 6) et N cycles Random.
-#   --mode resume           : Reprend un benchmark existant (ex: data_bench_al & data_bench_random après 3 cycles),
-#                             effectue le dispatch en attente (C_last -> C_next) puis lance N cycles supplémentaires
-#                             (défaut: 3 -> total 6 cycles).
+#   --mode fresh   (défaut) : Réinitialise 2 splits 4-way strictement identiques (train/val/pool/test gelé, seed=42),
+#                             puis enchaîne N cycles Active Learning (défaut: 3, +100 imgs/cycle) et N cycles Random.
+#   --mode resume           : Reprend un benchmark existant, effectue le dispatch en attente puis lance N cycles supplémentaires.
 #
 # Exemples d'utilisation :
-#   # Lancer 6 cycles complets AL puis Random (recommandé, dans data_bench_*_6c & performances_bench_*_6c.csv)
+#   # Réinitialiser AL & Random + lancer 3 cycles par +100 images (défaut -> *_tail_v3_3c)
 #   bash scripts/RF_DETR/run_benchmark_al_vs_random.sh
+#
+#   # Réinitialiser même si les CSV/dossiers existent déjà
+#   bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --force
 #
 #   # Prévisualiser les commandes sans exécuter (dry-run)
 #   bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --dry-run
 #
-#   # Continuer les 3 cycles actuels (data_bench_al / data_bench_random) jusqu'au Cycle 6 (C4 -> C6)
-#   bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --mode resume --cycles 3
-#
-#   # Lancer en arrière-plan pour la nuit avec logs automatiques
-#   nohup bash scripts/RF_DETR/run_benchmark_al_vs_random.sh > /dev/null 2>&1 &
+#   # Continuer un benchmark existant de 3 cycles supplémentaires
+#   bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --mode resume --tag tail_v3_3c --cycles 3
 
 set -euo pipefail
 
@@ -42,10 +40,10 @@ fi
 # Paramètres par défaut (identiques au protocole benchmark 3 cycles)
 # ---------------------------------------------------------------------------
 MODE="fresh"            # fresh | resume
-CYCLES=""               # défaut auto : 6 en fresh, 3 en resume
-TAG="__AUTO__"          # défaut auto : "${CYCLES}c" en fresh, "" (dossiers de base) en resume
+CYCLES=""               # défaut auto : 3 en fresh (C1=400 -> +100 -> C2=500 -> +100 -> C3=600), 3 en resume
+TAG="__AUTO__"          # défaut auto : "tail_v3_${CYCLES}c" en fresh, "" en resume
 ONLY="both"             # both | al | random
-FORCE=0                 # 1 = autorise l'écrasement de CSV/splits existants en mode fresh
+FORCE=0                 # 1 = autorise l'écrasement/réinitialisation de CSV/splits existants en mode fresh
 DRY_RUN=0               # 1 = affiche les commandes sans exécuter
 ENABLE_LOG=1            # 1 = sauvegarde aussi toute la sortie dans runs/rf_detr/logs/
 CUSTOM_LOG_FILE=""
@@ -54,7 +52,7 @@ CUSTOM_LOG_FILE=""
 N_TRAIN=200
 N_VAL=200
 N_TEST=2000
-N_SELECT=200
+N_SELECT=100
 VAL_RATIO="0.0"
 SEED=42
 
@@ -65,6 +63,7 @@ RFDETR_BATCH=8
 RFDETR_GRAD_ACCUM=2
 RFDETR_PATIENCE=35
 RFDETR_MIN_DELTA="0.0005"
+RFDETR_BEST_METRIC="val_loss" # val_loss (min total val/loss, défaut) | map | mar
 RFDETR_LR="3.2e-4"
 RFDETR_LR_ENCODER="4.0e-4"
 RFDETR_WEIGHT_DECAY="5e-4"
@@ -80,8 +79,13 @@ RFDETR_CLIP_MAX_NORM="0.1"
 RFDETR_AUG_PRESET="light"
 RFDETR_WORKERS=4
 
-# Hyperparamètres Loss Predictor (TabPFN v3.5 Full-Fit par défaut) & Dispatch Hybrid
-LP_ARCH="tabpfn"
+# Hyperparamètres Loss Predictor (ENS_Tail3_LSE15 + 382 features ABCGFH+sharpD par défaut) & Dispatch Hybrid
+LP_ARCH="tail_ens_lse15"
+TAIL_ENS_FUSION="lse15"
+TAIL_ENS_TABM_SEEDS=8
+TAIL_ENS_TABM_EPOCHS=20
+TAIL_ENS_LGBM_SEEDS=5
+USE_LIT_V3_FEATURES=1
 TABPFN_VERSION="v3.5"
 TABPFN_BACKEND="local"
 TABPFN_FEATURE_SET="ultra"
@@ -95,13 +99,13 @@ usage() {
   cat <<EOF
 Usage: $0 [options]
 
-Benchmark complet comparant Active Learning Shift-Proof (ENS_C_LSE + Hybrid) vs Random Baseline.
+Benchmark complet comparant Active Learning (ENS_Tail3_LSE15 + 382 feats ABCGFH+sharpD + Hybrid) vs Random Baseline.
 
 Modes & exécution :
-  --mode MODE            fresh (défaut, repart de zéro) | resume (continue un benchmark existant)
-  --cycles N             Nombre de cycles à exécuter (défaut: 6 en fresh, 3 en resume)
-  --tag TAG              Suffixe des dossiers/CSV (défaut: "<N>c" en fresh, vide "" en resume)
-                         Ex: --tag 6c -> data_bench_al_6c, performances_bench_al_6c.csv
+  --mode MODE            fresh (défaut, réinitialise les données AL & Random à l'identique) | resume (continue un benchmark existant)
+  --cycles N             Nombre de cycles à exécuter (défaut: 3 en fresh, 3 en resume)
+  --tag TAG              Suffixe des dossiers/CSV (défaut: "tail_v3_<N>c" en fresh, vide "" en resume)
+                         Ex: --tag tail_v3_3c -> data_bench_al_tail_v3_3c, performances_bench_al_tail_v3_3c.csv
                          Ex: --tag "" -> data_bench_al, performances_bench_al.csv
   --only TARGET          Exécuter uniquement : both (défaut) | al | random
   --force                En mode fresh, autorise la réinitialisation si les CSV cibles existent déjà
@@ -113,17 +117,18 @@ Protocole dataset & acquisition :
   --n-train N            Images train initiales en mode fresh (défaut: 200)
   --n-val N              Images val i.i.d. fixes (défaut: 200)
   --n-test N             Images frozen test gelées (défaut: 2000)
-  --n-select N           Images ajoutées par cycle (défaut: 200)
+  --n-select N           Images ajoutées par cycle (défaut: 100)
   --val-ratio R          Part envoyée vers val (défaut: 0.0 -> val fixe anti-biais)
   --seed N               Graine aléatoire partagée AL & Random (défaut: 42)
 
-Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur TabPFN v3.5 :
+Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur ENS_Tail3_LSE15 :
   --model NAME           Variante RF-DETR : nano | small | base | medium | large (défaut: nano)
   --epochs N             Époques max RF-DETR par cycle (défaut: 100)
   --batch N              Batch size RF-DETR (défaut: 8)
   --grad-accum N         Gradient accumulation steps (défaut: 2 -> batch effectif 16)
   --patience N           Early stopping patience (défaut: 35)
-  --min-delta D          Delta min mAP50-95 pour early stopping (défaut: 0.0005)
+  --min-delta D          Delta min d'amélioration pour early stopping (défaut: 0.0005)
+  --best-model-metric M  Critère best checkpoint & early stopping : val_loss (min val/loss totale, défaut) | map | mar
   --lr LR                Learning rate tête/décodeur (défaut: 3.2e-4)
   --lr-encoder LR        Learning rate encodeur DINOv2 (défaut: 4.0e-4)
   --weight-decay WD      Weight decay AdamW (défaut: 5e-4)
@@ -138,7 +143,12 @@ Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur TabPFN v3.5 :
   --clip-max-norm C      Gradient clipping L2 norm (défaut: 0.1)
   --aug-preset NAME      Augmentation train : light (défaut) | default | medium | medium_no_erase | strong
   --workers N            Dataloader workers (défaut: 4)
-  --lp-arch NAME         Loss Predictor : tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp
+  --lp-arch NAME         Loss Predictor : tail_ens_lse15 (ENS_Tail3_LSE15 + 382 feats, défaut) | tabpfn | shift_proof_ens | residual_mlp
+  --tail-ens-fusion M    Fusion ENS_Tail3 : lse15 (défaut) | mean
+  --tail-ens-tabm-seeds N Nombre de seeds TabM+PLR dans ENS_Tail3 (défaut: 8)
+  --tail-ens-tabm-epochs N Époques par seed TabM+PLR dans ENS_Tail3 (défaut: 20)
+  --tail-ens-lgbm-seeds N Nombre de seeds LightGBM Gamma dans ENS_Tail3 (défaut: 5)
+  --no-lit-v3-features   Désactive l'extraction GPU des 84 features V3 (A+B+C+G)
   --tabpfn-version VER   Version TabPFN : v3.5 (défaut) | v3.5-fast | v3 | v2.5
   --tabpfn-backend NAME  Backend TabPFN : local (défaut) | client | auto
   --tabpfn-feature-set S Features TabPFN : ultra (défaut) | raw | raw_only | mono42
@@ -150,14 +160,14 @@ Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur TabPFN v3.5 :
   -h, --help             Affiche cette aide
 
 Exemples :
-  # 6 cycles complets from scratch (AL puis Random) -> *_6c
+  # Réinitialiser AL & Random à l'identique + 3 cycles par +100 images (ENS_Tail3_LSE15 + 382 feats) -> *_tail_v3_3c
   bash $0
 
-  # 6 cycles from scratch avec +100 images/cycle
-  bash $0 --cycles 6 --n-select 100 --tag 6c_s100
+  # Réinitialiser même si *_tail_v3_3c existe déjà
+  bash $0 --force
 
-  # Continuer le benchmark 3 cycles existant (data_bench_al & data_bench_random) de C4 à C6
-  bash $0 --mode resume --cycles 3
+  # Continuer le benchmark existant de 3 cycles supplémentaires
+  bash $0 --mode resume --tag tail_v3_3c --cycles 3
 EOF
 }
 
@@ -183,6 +193,7 @@ while [[ $# -gt 0 ]]; do
     --grad-accum)       RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)         RFDETR_PATIENCE="$2"; shift 2 ;;
     --min-delta)        RFDETR_MIN_DELTA="$2"; shift 2 ;;
+    --best-model-metric) RFDETR_BEST_METRIC="$2"; shift 2 ;;
     --lr)               RFDETR_LR="$2"; shift 2 ;;
     --lr-encoder)       RFDETR_LR_ENCODER="$2"; shift 2 ;;
     --weight-decay)     RFDETR_WEIGHT_DECAY="$2"; shift 2 ;;
@@ -198,6 +209,11 @@ while [[ $# -gt 0 ]]; do
     --aug-preset)       RFDETR_AUG_PRESET="$2"; shift 2 ;;
     --workers)          RFDETR_WORKERS="$2"; shift 2 ;;
     --lp-arch)             LP_ARCH="$2"; shift 2 ;;
+    --tail-ens-fusion)     TAIL_ENS_FUSION="$2"; shift 2 ;;
+    --tail-ens-tabm-seeds) TAIL_ENS_TABM_SEEDS="$2"; shift 2 ;;
+    --tail-ens-tabm-epochs) TAIL_ENS_TABM_EPOCHS="$2"; shift 2 ;;
+    --tail-ens-lgbm-seeds) TAIL_ENS_LGBM_SEEDS="$2"; shift 2 ;;
+    --no-lit-v3-features)  USE_LIT_V3_FEATURES=0; shift ;;
     --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
     --tabpfn-backend)      TABPFN_BACKEND="$2"; shift 2 ;;
     --tabpfn-feature-set)  TABPFN_FEATURE_SET="$2"; shift 2 ;;
@@ -224,7 +240,7 @@ fi
 # Valeurs automatiques selon le mode
 if [[ -z "${CYCLES}" ]]; then
   if [[ "${MODE}" == "fresh" ]]; then
-    CYCLES=6
+    CYCLES=3
   else
     CYCLES=3
   fi
@@ -232,7 +248,11 @@ fi
 
 if [[ "${TAG}" == "__AUTO__" ]]; then
   if [[ "${MODE}" == "fresh" ]]; then
-    TAG="${CYCLES}c"
+    if [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+      TAG="tail_v3_${CYCLES}c"
+    else
+      TAG="${CYCLES}c"
+    fi
   else
     TAG=""
   fi
@@ -293,8 +313,10 @@ echo " Benchmark RF-DETR (${RFDETR_MODEL}) — Active Learning vs Random"
 echo " Mode        : ${MODE} (${CYCLES} cycles à exécuter | cible: ${ONLY})"
 echo " Tag         : ${TAG:-<base>}"
 echo " Protocole   : train=${N_TRAIN}, val=${N_VAL} (val_ratio=${VAL_RATIO}), test=${N_TEST} (gelé), +${N_SELECT}/cycle, seed=${SEED}"
-echo " Détecteur   : epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE} (min_delta=${RFDETR_MIN_DELTA}), lr=${RFDETR_LR}/${RFDETR_LR_ENCODER}, ${RFDETR_LR_SCHEDULER}(warmup=${RFDETR_WARMUP_EPOCHS}), wd=${RFDETR_WEIGHT_DECAY}, drop_path=${RFDETR_DROP_PATH}, ema=${RFDETR_EMA_DECAY}, aug=${RFDETR_AUG_PRESET}"
-if [[ "${LP_ARCH}" == "tabpfn" ]]; then
+echo " Détecteur   : epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, best=${RFDETR_BEST_METRIC}, patience=${RFDETR_PATIENCE} (min_delta=${RFDETR_MIN_DELTA}), lr=${RFDETR_LR}/${RFDETR_LR_ENCODER}, ${RFDETR_LR_SCHEDULER}(warmup=${RFDETR_WARMUP_EPOCHS}), wd=${RFDETR_WEIGHT_DECAY}, drop_path=${RFDETR_DROP_PATH}, ema=${RFDETR_EMA_DECAY}, aug=${RFDETR_AUG_PRESET}"
+if [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+  echo " Prédicteur  : ENS_Tail3_${TAIL_ENS_FUSION^^} (TabM-Tweedie ${TAIL_ENS_TABM_SEEDS}sx${TAIL_ENS_TABM_EPOCHS}ep + TabPFN v3.5 Unseen + LGBM-Gamma ${TAIL_ENS_LGBM_SEEDS}s, lit_v3_gpu=${USE_LIT_V3_FEATURES} -> 382 feats), hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
+elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
   echo " Prédicteur  : TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 1x Full-Fit 100% train+val, feat=${TABPFN_FEATURE_SET}), hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
 else
   echo " Prédicteur  : arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
@@ -359,8 +381,13 @@ if [[ "${MODE}" == "fresh" ]]; then
   echo "[$(timestamp)] === Préparation des splits 4-way identiques (seed=${SEED}) ==="
 
   if [[ "${ONLY}" == "both" || "${ONLY}" == "al" ]]; then
-    # Nettoie un éventuel dispatch_history.json et les anciens CSV pour repartir de zéro proprement
-    run_cmd rm -f "${AL_DATA_DIR}/dispatch_history.json" "${AL_CSV}" "${AL_CSV%.csv}_per_class.csv"
+    # Nettoie dispatch_history, anciens CSV, caches .npz features et anciens artefacts prédicteur pour repartir à 100% de zéro
+    run_cmd rm -f "${AL_DATA_DIR}/dispatch_history.json" "${AL_CSV}" "${AL_CSV%.csv}_per_class.csv" \
+      "${AL_DATA_DIR}"/al_features_rf_detr_*.npz \
+      "${AL_DATA_DIR}"/lit_v3_gpu_features_*.npz \
+      "${AL_DATA_DIR}"/lit_extra_features_*.npz \
+      "${AL_DATA_DIR}"/lit_sahi_features_*.npz
+    run_cmd rm -rf "${AL_LP_OUT_DIR}"
     run_cmd "${PYTHON}" scripts/RF_DETR/split_dataset.py \
       --n-train "${N_TRAIN}" \
       --n-val "${N_VAL}" \
@@ -370,7 +397,9 @@ if [[ "${MODE}" == "fresh" ]]; then
   fi
 
   if [[ "${ONLY}" == "both" || "${ONLY}" == "random" ]]; then
-    run_cmd rm -f "${RND_DATA_DIR}/dispatch_history.json" "${RND_CSV}" "${RND_CSV%.csv}_per_class.csv"
+    run_cmd rm -f "${RND_DATA_DIR}/dispatch_history.json" "${RND_CSV}" "${RND_CSV%.csv}_per_class.csv" \
+      "${RND_DATA_DIR}"/al_features_rf_detr_*.npz \
+      "${RND_DATA_DIR}"/lit_v3_gpu_features_*.npz
     run_cmd "${PYTHON}" scripts/RF_DETR/split_dataset.py \
       --n-train "${N_TRAIN}" \
       --n-val "${N_VAL}" \
@@ -403,45 +432,55 @@ if [[ "${ONLY}" == "both" || "${ONLY}" == "al" ]]; then
 
   echo ""
   echo "[$(timestamp)] === Lancement Active Learning (${CYCLES} cycles -> ${AL_CSV}) ==="
-  run_cmd bash scripts/RF_DETR/run_active_learning_loop.sh \
-    --data-dir "${AL_DATA_DIR}" \
-    --run-name "${AL_RUN_NAME}" \
-    --lp-out-dir "${AL_LP_OUT_DIR}" \
-    --metrics-csv "${AL_CSV}" \
-    --model "${RFDETR_MODEL}" \
-    --epochs "${RFDETR_EPOCHS}" \
-    --batch "${RFDETR_BATCH}" \
-    --grad-accum "${RFDETR_GRAD_ACCUM}" \
-    --patience "${RFDETR_PATIENCE}" \
-    --min-delta "${RFDETR_MIN_DELTA}" \
-    --lr "${RFDETR_LR}" \
-    --lr-encoder "${RFDETR_LR_ENCODER}" \
-    --weight-decay "${RFDETR_WEIGHT_DECAY}" \
-    --lr-scheduler "${RFDETR_LR_SCHEDULER}" \
-    --lr-min-factor "${RFDETR_LR_MIN_FACTOR}" \
-    --warmup-epochs "${RFDETR_WARMUP_EPOCHS}" \
-    --lr-vit-layer-decay "${RFDETR_LR_VIT_LAYER_DECAY}" \
-    --lr-component-decay "${RFDETR_LR_COMPONENT_DECAY}" \
-    --drop-path "${RFDETR_DROP_PATH}" \
-    --ema-decay "${RFDETR_EMA_DECAY}" \
-    --ema-tau "${RFDETR_EMA_TAU}" \
-    --clip-max-norm "${RFDETR_CLIP_MAX_NORM}" \
-    --aug-preset "${RFDETR_AUG_PRESET}" \
-    --workers "${RFDETR_WORKERS}" \
-    --max-cycles "${CYCLES}" \
-    --n-select "${N_SELECT}" \
-    --val-ratio "${VAL_RATIO}" \
-    --strategy hybrid \
-    --ucb-kappa "${UCB_KAPPA}" \
-    --density-alpha "${DENSITY_ALPHA}" \
-    --hybrid-pool-mult "${HYBRID_POOL_MULT}" \
-    --lp-arch "${LP_ARCH}" \
-    --tabpfn-version "${TABPFN_VERSION}" \
-    --tabpfn-backend "${TABPFN_BACKEND}" \
-    --tabpfn-feature-set "${TABPFN_FEATURE_SET}" \
-    --lp-folds "${LP_FOLDS}" \
-    --lp-epochs "${LP_EPOCHS}" \
+  al_loop_args=(
+    --data-dir "${AL_DATA_DIR}"
+    --run-name "${AL_RUN_NAME}"
+    --lp-out-dir "${AL_LP_OUT_DIR}"
+    --metrics-csv "${AL_CSV}"
+    --model "${RFDETR_MODEL}"
+    --epochs "${RFDETR_EPOCHS}"
+    --batch "${RFDETR_BATCH}"
+    --grad-accum "${RFDETR_GRAD_ACCUM}"
+    --patience "${RFDETR_PATIENCE}"
+    --min-delta "${RFDETR_MIN_DELTA}"
+    --best-model-metric "${RFDETR_BEST_METRIC}"
+    --lr "${RFDETR_LR}"
+    --lr-encoder "${RFDETR_LR_ENCODER}"
+    --weight-decay "${RFDETR_WEIGHT_DECAY}"
+    --lr-scheduler "${RFDETR_LR_SCHEDULER}"
+    --lr-min-factor "${RFDETR_LR_MIN_FACTOR}"
+    --warmup-epochs "${RFDETR_WARMUP_EPOCHS}"
+    --lr-vit-layer-decay "${RFDETR_LR_VIT_LAYER_DECAY}"
+    --lr-component-decay "${RFDETR_LR_COMPONENT_DECAY}"
+    --drop-path "${RFDETR_DROP_PATH}"
+    --ema-decay "${RFDETR_EMA_DECAY}"
+    --ema-tau "${RFDETR_EMA_TAU}"
+    --clip-max-norm "${RFDETR_CLIP_MAX_NORM}"
+    --aug-preset "${RFDETR_AUG_PRESET}"
+    --workers "${RFDETR_WORKERS}"
+    --max-cycles "${CYCLES}"
+    --n-select "${N_SELECT}"
+    --val-ratio "${VAL_RATIO}"
+    --strategy hybrid
+    --ucb-kappa "${UCB_KAPPA}"
+    --density-alpha "${DENSITY_ALPHA}"
+    --hybrid-pool-mult "${HYBRID_POOL_MULT}"
+    --lp-arch "${LP_ARCH}"
+    --tail-ens-fusion "${TAIL_ENS_FUSION}"
+    --tail-ens-tabm-seeds "${TAIL_ENS_TABM_SEEDS}"
+    --tail-ens-tabm-epochs "${TAIL_ENS_TABM_EPOCHS}"
+    --tail-ens-lgbm-seeds "${TAIL_ENS_LGBM_SEEDS}"
+    --tabpfn-version "${TABPFN_VERSION}"
+    --tabpfn-backend "${TABPFN_BACKEND}"
+    --tabpfn-feature-set "${TABPFN_FEATURE_SET}"
+    --lp-folds "${LP_FOLDS}"
+    --lp-epochs "${LP_EPOCHS}"
     --seed "${SEED}"
+  )
+  if (( USE_LIT_V3_FEATURES == 0 )); then
+    al_loop_args+=(--no-lit-v3-features)
+  fi
+  run_cmd bash scripts/RF_DETR/run_active_learning_loop.sh "${al_loop_args[@]}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -472,6 +511,7 @@ if [[ "${ONLY}" == "both" || "${ONLY}" == "random" ]]; then
     --grad-accum "${RFDETR_GRAD_ACCUM}" \
     --patience "${RFDETR_PATIENCE}" \
     --min-delta "${RFDETR_MIN_DELTA}" \
+    --best-model-metric "${RFDETR_BEST_METRIC}" \
     --lr "${RFDETR_LR}" \
     --lr-encoder "${RFDETR_LR_ENCODER}" \
     --weight-decay "${RFDETR_WEIGHT_DECAY}" \
@@ -534,8 +574,11 @@ if n >= 2:
 PYEOF
   echo ""
   echo "[$(timestamp)] === Génération automatique des plots comparatifs -> ${PLOTS_OUT_DIR}/ ==="
-  PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
-  if [[ "${LP_ARCH}" != "tabpfn" ]]; then
+  if [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+    PRED_LBL="ENS_Tail3_${TAIL_ENS_FUSION^^} (382 feats) + Hybrid"
+  elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
+    PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
+  else
     PRED_LBL="${LP_ARCH} + Hybrid"
   fi
   if [[ -z "${MPLCONFIGDIR:-}" && ! -w "${HOME}" ]]; then
@@ -552,8 +595,11 @@ fi
 
 # En mode dry-run, affiche aussi la commande de plotting finale
 if (( DRY_RUN == 1 )); then
-  PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
-  if [[ "${LP_ARCH}" != "tabpfn" ]]; then
+  if [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+    PRED_LBL="ENS_Tail3_${TAIL_ENS_FUSION^^} (382 feats) + Hybrid"
+  elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
+    PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
+  else
     PRED_LBL="${LP_ARCH} + Hybrid"
   fi
   run_cmd "${PYTHON}" scripts/RF_DETR/plot_benchmark_results.py \

@@ -46,6 +46,7 @@ RFDETR_BATCH=8
 RFDETR_GRAD_ACCUM=2
 RFDETR_PATIENCE=35
 RFDETR_MIN_DELTA="0.0005"
+RFDETR_BEST_METRIC="val_loss" # val_loss (min total val/loss, défaut) | map | mar
 RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560 base)
 RFDETR_LR="3.2e-4"
 RFDETR_LR_ENCODER="4.0e-4"
@@ -61,7 +62,13 @@ RFDETR_EMA_TAU=100
 RFDETR_CLIP_MAX_NORM="0.1"
 RFDETR_AUG_PRESET="light"
 RFDETR_WORKERS=4
-LP_ARCH="tabpfn"           # tabpfn (TabPFN v3.5 Full-Fit train+val, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+LP_ARCH="tail_ens_lse15"   # tail_ens_lse15 (ENS_Tail3_LSE15 + 382 feats ABCGFH+sharpD, défaut) | tabpfn | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+# Paramètres Right-Tail Ensemble V3 (utilisés quand --lp-arch tail_ens_lse15)
+TAIL_ENS_FUSION="lse15"    # lse15 (LogSumExp beta=1.5, champion queue droite) | mean
+TAIL_ENS_TABM_SEEDS=8
+TAIL_ENS_TABM_EPOCHS=20
+TAIL_ENS_LGBM_SEEDS=5
+USE_LIT_V3_FEATURES=1      # 1 = extrait les 84 features GPU V3 (A+B+C+G -> 382 feats total), 0 = fallback 288 feats
 # Paramètres TabPFN v3.5 (utilisés quand --lp-arch tabpfn)
 TABPFN_BACKEND="local"     # local (tabpfn GPU/CPU) | client (tabpfn-client) | auto
 TABPFN_VERSION="v3.5"      # v3.5 | v3.5-fast | v3 | v2.5
@@ -113,7 +120,8 @@ Options:
   --batch N              RF-DETR per-step batch size (default: 8)
   --grad-accum N         RF-DETR gradient accumulation steps (default: 2 -> effective batch 16)
   --patience N           RF-DETR early stopping patience (default: 35)
-  --min-delta D          RF-DETR minimum mAP50-95 delta to reset early stopping (default: 0.0005)
+  --min-delta D          RF-DETR minimum improvement delta to reset early stopping (default: 0.0005)
+  --best-model-metric M  Best checkpoint & early stopping criterion: val_loss (min total val/loss, default) | map | mar
   --lr LR                RF-DETR decoder/head learning rate (default: 3.2e-4)
   --lr-encoder LR        RF-DETR DINOv2 encoder learning rate (default: 4.0e-4)
   --weight-decay WD      RF-DETR AdamW weight decay (default: 5e-4)
@@ -129,7 +137,12 @@ Options:
   --aug-preset NAME      RF-DETR train augmentation preset: default | light (default) | medium | medium_no_erase | strong
   --workers N            RF-DETR dataloader workers (default: 4)
   --imgsz N              Optional square resolution override; 0 = native (default: 0)
-  --lp-arch NAME         Loss Predictor: tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+  --lp-arch NAME         Loss Predictor: tail_ens_lse15 (ENS_Tail3_LSE15 + 382 feats, défaut) | tabpfn | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+  --tail-ens-fusion M    Fusion ENS_Tail3: lse15 (défaut) | mean
+  --tail-ens-tabm-seeds N Nombre de seeds TabM+PLR dans ENS_Tail3 (défaut: 8)
+  --tail-ens-tabm-epochs N Époques par seed TabM+PLR dans ENS_Tail3 (défaut: 20)
+  --tail-ens-lgbm-seeds N Nombre de seeds LightGBM Gamma dans ENS_Tail3 (défaut: 5)
+  --no-lit-v3-features   Désactive l'extraction GPU des 84 features V3 (A+B+C+G)
   --tabpfn-version VER   TabPFN version: v3.5 (défaut) | v3.5-fast | v3 | v2.5
   --tabpfn-backend NAME  TabPFN backend: local (défaut) | client | auto
   --tabpfn-feature-set S Features TabPFN: ultra (défaut) | raw | raw_only | mono42
@@ -172,6 +185,7 @@ while [[ $# -gt 0 ]]; do
     --grad-accum)      RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)        RFDETR_PATIENCE="$2"; shift 2 ;;
     --min-delta)       RFDETR_MIN_DELTA="$2"; shift 2 ;;
+    --best-model-metric) RFDETR_BEST_METRIC="$2"; shift 2 ;;
     --lr)              RFDETR_LR="$2"; shift 2 ;;
     --lr-encoder)      RFDETR_LR_ENCODER="$2"; shift 2 ;;
     --weight-decay)    RFDETR_WEIGHT_DECAY="$2"; shift 2 ;;
@@ -188,6 +202,11 @@ while [[ $# -gt 0 ]]; do
     --workers)         RFDETR_WORKERS="$2"; shift 2 ;;
     --imgsz)           RFDETR_IMGSZ="$2"; shift 2 ;;
     --lp-arch)             LP_ARCH="$2"; shift 2 ;;
+    --tail-ens-fusion)     TAIL_ENS_FUSION="$2"; shift 2 ;;
+    --tail-ens-tabm-seeds) TAIL_ENS_TABM_SEEDS="$2"; shift 2 ;;
+    --tail-ens-tabm-epochs) TAIL_ENS_TABM_EPOCHS="$2"; shift 2 ;;
+    --tail-ens-lgbm-seeds) TAIL_ENS_LGBM_SEEDS="$2"; shift 2 ;;
+    --no-lit-v3-features)  USE_LIT_V3_FEATURES=0; shift ;;
     --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
     --tabpfn-backend)      TABPFN_BACKEND="$2"; shift 2 ;;
     --tabpfn-feature-set)  TABPFN_FEATURE_SET="$2"; shift 2 ;;
@@ -271,6 +290,8 @@ echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool ${PO
 echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE} (min_delta=${RFDETR_MIN_DELTA}), lr=${RFDETR_LR}/${RFDETR_LR_ENCODER}, sched=${RFDETR_LR_SCHEDULER}(warmup=${RFDETR_WARMUP_EPOCHS}, min=${RFDETR_LR_MIN_FACTOR}), wd=${RFDETR_WEIGHT_DECAY}, drop_path=${RFDETR_DROP_PATH}, ema=${RFDETR_EMA_DECAY}@${RFDETR_EMA_TAU}, aug=${RFDETR_AUG_PRESET}, imgsz=${RFDETR_IMGSZ}"
 if [[ "${STRATEGY}" == "random" ]]; then
   echo " Predictor:   SKIPPED (strategy=random baseline)"
+elif [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+  echo " Predictor:   ENS_Tail3_${TAIL_ENS_FUSION^^} (TabM-Tweedie ${TAIL_ENS_TABM_SEEDS}sx${TAIL_ENS_TABM_EPOCHS}ep + TabPFN v3.5 Unseen + LGBM-Gamma ${TAIL_ENS_LGBM_SEEDS}s, lit_v3_gpu=${USE_LIT_V3_FEATURES} -> 382 feats ABCGFH+sharpD)"
 elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
   echo " Predictor:   TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 1x Full-Fit 100% train+val, features=${TABPFN_FEATURE_SET}, target=${TABPFN_TARGET_TRANSFORM}, n_est=${TABPFN_N_ESTIMATORS})"
 else
@@ -319,7 +340,7 @@ while true; do
   echo "========================================================================"
 
   echo ""
-  echo "[$(timestamp)] [Cycle #${cycle} - Étape 1] Entraînement RF-DETR (${RFDETR_MODEL}, ${RFDETR_LR_SCHEDULER}, aug=${RFDETR_AUG_PRESET})..."
+  echo "[$(timestamp)] [Cycle #${cycle} - Étape 1] Entraînement RF-DETR (${RFDETR_MODEL}, ${RFDETR_LR_SCHEDULER}, aug=${RFDETR_AUG_PRESET}, best=${RFDETR_BEST_METRIC})..."
   "${PYTHON}" scripts/RF_DETR/training/train_rf_detr.py \
     --data "${DATA_DIR}/data.yaml" \
     --model "${RFDETR_MODEL}" \
@@ -341,6 +362,7 @@ while true; do
     --clip-max-norm "${RFDETR_CLIP_MAX_NORM}" \
     --patience "${RFDETR_PATIENCE}" \
     --min-delta "${RFDETR_MIN_DELTA}" \
+    --best-model-metric "${RFDETR_BEST_METRIC}" \
     --aug-preset "${RFDETR_AUG_PRESET}" \
     --workers "${RFDETR_WORKERS}" \
     --pin-memory \
@@ -426,8 +448,56 @@ while true; do
         --metrics-csv "${METRICS_CSV}"
     fi
 
+    if [[ "${LP_ARCH}" == "tail_ens_lse15" && "${USE_LIT_V3_FEATURES}" == "1" ]]; then
+      echo ""
+      echo "[$(timestamp)] [Cycle #${cycle} - Étape 3c] Extraction GPU unifiée des 84 features Littérature V3 (A+B+C+G: 512px, 512-Flip, 320px, SAHI 2x2, LAAL, Shift, Clutter)..."
+      lit_splits=(trainval)
+      if (( FROZEN_TEST_MODE == 1 )); then
+        lit_splits+=(pool test_eval)
+      else
+        lit_splits+=(test_eval)
+      fi
+      "${PYTHON}" scripts/RF_DETR/active_learning/extract_literature_v3_gpu.py \
+        --weights "${TRAIN_WEIGHTS}" \
+        --data-dir "${DATA_DIR}" \
+        --splits "${lit_splits[@]}" \
+        --imgsz "${RFDETR_IMGSZ}" \
+        --batch-size "${EXTRACT_BATCH}" \
+        --workers "${EXTRACT_WORKERS}"
+    fi
+
     echo ""
-    if [[ "${LP_ARCH}" == "tabpfn" ]]; then
+    if [[ "${LP_ARCH}" == "tail_ens_lse15" ]]; then
+      echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Fit & prédiction ENS_Tail3_${TAIL_ENS_FUSION^^} (382 feats ABCGFH+sharpD, 100% train+val -> ${POOL_SPLIT})..."
+      if [[ -z "${SKB_DATA_DIRECTORY:-}" && ! -w "${HOME}" ]]; then
+        export SKB_DATA_DIRECTORY="/tmp/skrub_data"
+      fi
+      if [[ -z "${MPLCONFIGDIR:-}" && ! -w "${HOME}" ]]; then
+        export MPLCONFIGDIR="/tmp/matplotlib"
+      fi
+      tail_ens_args=(
+        --trainval-npz "${TRAINVAL_NPZ}"
+        --test-npz "${POOL_NPZ}"
+        --out-dir "${LP_OUT_DIR}"
+        --fusion "${TAIL_ENS_FUSION}"
+        --tabm-seeds "${TAIL_ENS_TABM_SEEDS}"
+        --tabm-epochs "${TAIL_ENS_TABM_EPOCHS}"
+        --lgbm-seeds "${TAIL_ENS_LGBM_SEEDS}"
+        --seed "${SEED}"
+        --metrics-csv "${METRICS_CSV}"
+      )
+      if (( FROZEN_TEST_MODE == 1 )) && [[ -f "${TEST_EVAL_NPZ}" ]]; then
+        tail_ens_args+=(--extra-eval-npz "${TEST_EVAL_NPZ}")
+      fi
+      if (( USE_LIT_V3_FEATURES == 0 )); then
+        tail_ens_args+=(--no-lit-v3-features)
+      fi
+      "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor_tail_ensemble.py "${tail_ens_args[@]}"
+
+      # Archive par cycle les plots, CSV et métriques ENS_Tail3_LSE15
+      mkdir -p "${LP_OUT_DIR}/cycle_${archive_cycle}"
+      cp -f "${LP_OUT_DIR}"/*.png "${LP_OUT_DIR}"/*.csv "${LP_OUT_DIR}/history_and_metrics.json" "${LP_OUT_DIR}/cycle_${archive_cycle}/" 2>/dev/null || true
+    elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
       echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Fit & prédiction TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 100% train+val -> ${POOL_SPLIT})..."
       if [[ -z "${SKB_DATA_DIRECTORY:-}" && ! -w "${HOME}" ]]; then
         export SKB_DATA_DIRECTORY="/tmp/skrub_data"

@@ -65,8 +65,8 @@ RFDETR_BATCH=8
 RFDETR_GRAD_ACCUM=2
 RFDETR_PATIENCE=35
 RFDETR_MIN_DELTA="0.0005"
-RFDETR_LR="8e-5"
-RFDETR_LR_ENCODER="1.0e-4"
+RFDETR_LR="3.2e-4"
+RFDETR_LR_ENCODER="4.0e-4"
 RFDETR_WEIGHT_DECAY="5e-4"
 RFDETR_LR_SCHEDULER="cosine"
 RFDETR_LR_MIN_FACTOR="0.01"
@@ -124,8 +124,8 @@ Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur TabPFN v3.5 :
   --grad-accum N         Gradient accumulation steps (défaut: 2 -> batch effectif 16)
   --patience N           Early stopping patience (défaut: 35)
   --min-delta D          Delta min mAP50-95 pour early stopping (défaut: 0.0005)
-  --lr LR                Learning rate tête/décodeur (défaut: 8e-5)
-  --lr-encoder LR        Learning rate encodeur DINOv2 (défaut: 1.0e-4)
+  --lr LR                Learning rate tête/décodeur (défaut: 3.2e-4)
+  --lr-encoder LR        Learning rate encodeur DINOv2 (défaut: 4.0e-4)
   --weight-decay WD      Weight decay AdamW (défaut: 5e-4)
   --lr-scheduler NAME    Scheduler LR : cosine (défaut) | step
   --lr-min-factor F      Facteur LR final cosine (défaut: 0.01)

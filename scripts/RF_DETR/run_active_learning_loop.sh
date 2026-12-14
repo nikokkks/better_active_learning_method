@@ -47,8 +47,8 @@ RFDETR_GRAD_ACCUM=2
 RFDETR_PATIENCE=35
 RFDETR_MIN_DELTA="0.0005"
 RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560 base)
-RFDETR_LR="8e-5"
-RFDETR_LR_ENCODER="1.0e-4"
+RFDETR_LR="3.2e-4"
+RFDETR_LR_ENCODER="4.0e-4"
 RFDETR_WEIGHT_DECAY="5e-4"
 RFDETR_LR_SCHEDULER="cosine"
 RFDETR_LR_MIN_FACTOR="0.01"
@@ -114,8 +114,8 @@ Options:
   --grad-accum N         RF-DETR gradient accumulation steps (default: 2 -> effective batch 16)
   --patience N           RF-DETR early stopping patience (default: 35)
   --min-delta D          RF-DETR minimum mAP50-95 delta to reset early stopping (default: 0.0005)
-  --lr LR                RF-DETR decoder/head learning rate (default: 8e-5)
-  --lr-encoder LR        RF-DETR DINOv2 encoder learning rate (default: 1.0e-4)
+  --lr LR                RF-DETR decoder/head learning rate (default: 3.2e-4)
+  --lr-encoder LR        RF-DETR DINOv2 encoder learning rate (default: 4.0e-4)
   --weight-decay WD      RF-DETR AdamW weight decay (default: 5e-4)
   --lr-scheduler NAME    RF-DETR LR schedule: cosine (default) | step
   --lr-min-factor F      RF-DETR cosine final LR factor (default: 0.01)

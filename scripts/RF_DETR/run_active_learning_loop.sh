@@ -48,7 +48,17 @@ RFDETR_PATIENCE=15
 RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560 base)
 RFDETR_LR="1e-4"
 RFDETR_LR_ENCODER="1.5e-4"
-LP_ARCH="shift_proof_ens"  # shift_proof_ens (ENS_C_LSE) | residual_mlp | ens_b_lse | legacy_bignet
+LP_ARCH="tabpfn"           # tabpfn (TabPFN v3.5 Full-Fit train+val, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+# Paramètres TabPFN v3.5 (utilisés quand --lp-arch tabpfn)
+TABPFN_BACKEND="local"     # local (tabpfn GPU/CPU) | client (tabpfn-client) | auto
+TABPFN_VERSION="v3.5"      # v3.5 | v3.5-fast | v3 | v2.5
+TABPFN_FEATURE_SET="ultra" # ultra | raw | raw_only | mono42
+TABPFN_TARGET_TRANSFORM="raw" # raw | log1p | intra_split_z
+TABPFN_PRED_STAT="mean"    # mean | median
+TABPFN_N_ESTIMATORS="auto"
+TABPFN_FIT_MODE="fit_preprocessors"
+TABPFN_OOF_FOLDS=0         # 0 = Full-Fit 100% train+val uniquement (rapide) ; >1 ajoute OOF CV
+# Paramètres prédicteur DL (utilisés si --lp-arch shift_proof_ens|residual_mlp|ens_b_lse|legacy_bignet)
 LP_EPOCHS=500
 LP_BATCH=64
 LP_LR="1.2e-4"
@@ -92,8 +102,13 @@ Options:
   --grad-accum N         RF-DETR gradient accumulation steps (default: 2)
   --patience N           RF-DETR early stopping patience (default: 15)
   --imgsz N              Optional square resolution override; 0 = native (default: 0)
-  --lp-arch NAME         Loss Predictor architecture: shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet (default: shift_proof_ens)
-  --lp-epochs N          Loss Predictor epochs per fold (default: 160)
+  --lp-arch NAME         Loss Predictor: tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
+  --tabpfn-version VER   TabPFN version: v3.5 (défaut) | v3.5-fast | v3 | v2.5
+  --tabpfn-backend NAME  TabPFN backend: local (défaut) | client | auto
+  --tabpfn-feature-set S Features TabPFN: ultra (défaut) | raw | raw_only | mono42
+  --tabpfn-oof-folds N   Folds OOF CV TabPFN (défaut: 0 = Full-Fit seul sur tout train+val)
+  --tabpfn-n-estimators N Nombre de passes TabPFN ('auto' ou entier, défaut: auto)
+  --lp-epochs N          Loss Predictor DL epochs per fold (default: 500)
   --lp-batch N           Loss Predictor batch size (default: 64)
   --lp-lr LR             Loss Predictor AdamW learning rate (default: 1.2e-3)
   --lp-folds N           Loss Predictor stratified K-folds (default: 5)
@@ -131,8 +146,16 @@ while [[ $# -gt 0 ]]; do
     --grad-accum)      RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)        RFDETR_PATIENCE="$2"; shift 2 ;;
     --imgsz)           RFDETR_IMGSZ="$2"; shift 2 ;;
-    --lp-arch)         LP_ARCH="$2"; shift 2 ;;
-    --lp-epochs)       LP_EPOCHS="$2"; shift 2 ;;
+    --lp-arch)             LP_ARCH="$2"; shift 2 ;;
+    --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
+    --tabpfn-backend)      TABPFN_BACKEND="$2"; shift 2 ;;
+    --tabpfn-feature-set)  TABPFN_FEATURE_SET="$2"; shift 2 ;;
+    --tabpfn-target-transform) TABPFN_TARGET_TRANSFORM="$2"; shift 2 ;;
+    --tabpfn-pred-stat)    TABPFN_PRED_STAT="$2"; shift 2 ;;
+    --tabpfn-n-estimators) TABPFN_N_ESTIMATORS="$2"; shift 2 ;;
+    --tabpfn-fit-mode)     TABPFN_FIT_MODE="$2"; shift 2 ;;
+    --tabpfn-oof-folds)    TABPFN_OOF_FOLDS="$2"; shift 2 ;;
+    --lp-epochs)           LP_EPOCHS="$2"; shift 2 ;;
     --lp-batch)        LP_BATCH="$2"; shift 2 ;;
     --lp-lr)           LP_LR="$2"; shift 2 ;;
     --lp-folds)        LP_FOLDS="$2"; shift 2 ;;
@@ -208,6 +231,8 @@ echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool ${PO
 echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}, imgsz=${RFDETR_IMGSZ}"
 if [[ "${STRATEGY}" == "random" ]]; then
   echo " Predictor:   SKIPPED (strategy=random baseline)"
+elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
+  echo " Predictor:   TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, Full-Fit 100% train+val, features=${TABPFN_FEATURE_SET}, target=${TABPFN_TARGET_TRANSFORM}, n_est=${TABPFN_N_ESTIMATORS}, oof_folds=${TABPFN_OOF_FOLDS})"
 else
   echo " Predictor:   arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, lr=${LP_LR}, ChampRank(lam=${LP_LAMBDA_WEIGHT}+mle=${LP_LISTMLE_WEIGHT}@top${LP_LISTMLE_TOPK}, val_w=${LP_VAL_WEIGHT}), select=MA${LP_CKPT_MA}(-Lambda@val), fusion=${LP_FUSION}@${LP_FUSION_BETA}"
 fi
@@ -329,37 +354,63 @@ while true; do
     fi
 
     echo ""
-    echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Entraînement du prédicteur de loss Shift-Proof (${LP_ARCH}, ${LP_FOLDS}-fold -> ${POOL_SPLIT})..."
-    lp_args=(
-      --trainval-npz "${TRAINVAL_NPZ}"
-      --test-npz "${POOL_NPZ}"
-      --arch "${LP_ARCH}"
-      --epochs "${LP_EPOCHS}"
-      --batch-size "${LP_BATCH}"
-      --lr "${LP_LR}"
-      --n-folds "${LP_FOLDS}"
-      --val-weight "${LP_VAL_WEIGHT}"
-      --lambda-weight "${LP_LAMBDA_WEIGHT}"
-      --listmle-weight "${LP_LISTMLE_WEIGHT}"
-      --listmle-topk "${LP_LISTMLE_TOPK}"
-      --fusion "${LP_FUSION}"
-      --fusion-beta "${LP_FUSION_BETA}"
-      --ckpt-ma-window "${LP_CKPT_MA}"
-      --mono-l2 "${LP_MONO_L2}"
-      --seed "${SEED}"
-      --out-dir "${LP_OUT_DIR}"
-      --metrics-csv "${METRICS_CSV}"
-    )
-    if [[ "${LP_ARCH}" == "legacy_bignet" ]]; then
-      lp_args+=(
-        --top-gamma "${LP_TOP_GAMMA}"
-        --listnet-weight "${LP_LISTNET_WEIGHT}"
-        --listnet-tau "${LP_LISTNET_TAU}"
-        --pinball-weight "${LP_PINBALL_WEIGHT}"
-        --pinball-tau "${LP_PINBALL_TAU}"
+    if [[ "${LP_ARCH}" == "tabpfn" ]]; then
+      echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Fit & prédiction TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 100% train+val -> ${POOL_SPLIT})..."
+      if [[ -z "${SKB_DATA_DIRECTORY:-}" && ! -w "${HOME}" ]]; then
+        export SKB_DATA_DIRECTORY="/tmp/skrub_data"
+      fi
+      if [[ -z "${MPLCONFIGDIR:-}" && ! -w "${HOME}" ]]; then
+        export MPLCONFIGDIR="/tmp/matplotlib"
+      fi
+      tabpfn_args=(
+        --trainval-npz "${TRAINVAL_NPZ}"
+        --test-npz "${POOL_NPZ}"
+        --out-dir "${LP_OUT_DIR}"
+        --backend "${TABPFN_BACKEND}"
+        --model-version "${TABPFN_VERSION}"
+        --feature-set "${TABPFN_FEATURE_SET}"
+        --target-transform "${TABPFN_TARGET_TRANSFORM}"
+        --pred-stat "${TABPFN_PRED_STAT}"
+        --n-estimators "${TABPFN_N_ESTIMATORS}"
+        --fit-mode "${TABPFN_FIT_MODE}"
+        --oof-folds "${TABPFN_OOF_FOLDS}"
+        --seed "${SEED}"
+        --metrics-csv "${METRICS_CSV}"
       )
+      "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py "${tabpfn_args[@]}"
+    else
+      echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Entraînement du prédicteur de loss Shift-Proof (${LP_ARCH}, ${LP_FOLDS}-fold -> ${POOL_SPLIT})..."
+      lp_args=(
+        --trainval-npz "${TRAINVAL_NPZ}"
+        --test-npz "${POOL_NPZ}"
+        --arch "${LP_ARCH}"
+        --epochs "${LP_EPOCHS}"
+        --batch-size "${LP_BATCH}"
+        --lr "${LP_LR}"
+        --n-folds "${LP_FOLDS}"
+        --val-weight "${LP_VAL_WEIGHT}"
+        --lambda-weight "${LP_LAMBDA_WEIGHT}"
+        --listmle-weight "${LP_LISTMLE_WEIGHT}"
+        --listmle-topk "${LP_LISTMLE_TOPK}"
+        --fusion "${LP_FUSION}"
+        --fusion-beta "${LP_FUSION_BETA}"
+        --ckpt-ma-window "${LP_CKPT_MA}"
+        --mono-l2 "${LP_MONO_L2}"
+        --seed "${SEED}"
+        --out-dir "${LP_OUT_DIR}"
+        --metrics-csv "${METRICS_CSV}"
+      )
+      if [[ "${LP_ARCH}" == "legacy_bignet" ]]; then
+        lp_args+=(
+          --top-gamma "${LP_TOP_GAMMA}"
+          --listnet-weight "${LP_LISTNET_WEIGHT}"
+          --listnet-tau "${LP_LISTNET_TAU}"
+          --pinball-weight "${LP_PINBALL_WEIGHT}"
+          --pinball-tau "${LP_PINBALL_TAU}"
+        )
+      fi
+      "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor.py "${lp_args[@]}"
     fi
-    "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor.py "${lp_args[@]}"
   fi
 
   # Si c'est le dernier cycle demandé, inutile de dispatcher des images supplémentaires après la dernière évaluation

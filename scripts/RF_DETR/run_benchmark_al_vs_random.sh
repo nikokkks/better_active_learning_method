@@ -65,8 +65,12 @@ RFDETR_BATCH=8
 RFDETR_GRAD_ACCUM=2
 RFDETR_PATIENCE=15
 
-# Hyperparamètres Loss Predictor Shift-Proof & Dispatch Hybrid
-LP_ARCH="shift_proof_ens"
+# Hyperparamètres Loss Predictor (TabPFN v3.5 Full-Fit par défaut) & Dispatch Hybrid
+LP_ARCH="tabpfn"
+TABPFN_VERSION="v3.5"
+TABPFN_BACKEND="local"
+TABPFN_FEATURE_SET="ultra"
+TABPFN_OOF_FOLDS=0
 LP_FOLDS=10
 LP_EPOCHS=500
 UCB_KAPPA="0.5"
@@ -105,8 +109,12 @@ Détecteur & Prédicteur Shift-Proof :
   --batch N              Batch size RF-DETR (défaut: 8)
   --grad-accum N         Gradient accumulation steps (défaut: 2 -> batch effectif 16)
   --patience N           Early stopping patience (défaut: 15)
-  --lp-arch NAME         Architecture Loss Predictor (défaut: shift_proof_ens)
-  --lp-folds N           Nombre de folds CV (défaut: 10)
+  --lp-arch NAME         Loss Predictor : tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp
+  --tabpfn-version VER   Version TabPFN : v3.5 (défaut) | v3.5-fast | v3 | v2.5
+  --tabpfn-backend NAME  Backend TabPFN : local (défaut) | client | auto
+  --tabpfn-feature-set S Features TabPFN : ultra (défaut) | raw | raw_only | mono42
+  --tabpfn-oof-folds N   Folds OOF CV TabPFN (défaut: 0 = Full-Fit seul)
+  --lp-folds N           Nombre de folds CV si DL (défaut: 10)
   --lp-epochs N          Époques par fold du prédicteur (défaut: 500)
   --ucb-kappa K          Bonus épistémique UCB (défaut: 0.5)
   --density-alpha A      Pondération densité objets (défaut: 0.50)
@@ -146,8 +154,12 @@ while [[ $# -gt 0 ]]; do
     --batch)            RFDETR_BATCH="$2"; shift 2 ;;
     --grad-accum)       RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)         RFDETR_PATIENCE="$2"; shift 2 ;;
-    --lp-arch)          LP_ARCH="$2"; shift 2 ;;
-    --lp-folds)         LP_FOLDS="$2"; shift 2 ;;
+    --lp-arch)             LP_ARCH="$2"; shift 2 ;;
+    --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
+    --tabpfn-backend)      TABPFN_BACKEND="$2"; shift 2 ;;
+    --tabpfn-feature-set)  TABPFN_FEATURE_SET="$2"; shift 2 ;;
+    --tabpfn-oof-folds)    TABPFN_OOF_FOLDS="$2"; shift 2 ;;
+    --lp-folds)            LP_FOLDS="$2"; shift 2 ;;
     --lp-epochs)        LP_EPOCHS="$2"; shift 2 ;;
     --ucb-kappa)        UCB_KAPPA="$2"; shift 2 ;;
     --density-alpha)    DENSITY_ALPHA="$2"; shift 2 ;;
@@ -239,7 +251,11 @@ echo " Mode        : ${MODE} (${CYCLES} cycles à exécuter | cible: ${ONLY})"
 echo " Tag         : ${TAG:-<base>}"
 echo " Protocole   : train=${N_TRAIN}, val=${N_VAL} (val_ratio=${VAL_RATIO}), test=${N_TEST} (gelé), +${N_SELECT}/cycle, seed=${SEED}"
 echo " Détecteur   : epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}"
-echo " Prédicteur  : arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
+if [[ "${LP_ARCH}" == "tabpfn" ]]; then
+  echo " Prédicteur  : TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, Full-Fit 100% train+val, feat=${TABPFN_FEATURE_SET}, oof=${TABPFN_OOF_FOLDS}), hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
+else
+  echo " Prédicteur  : arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
+fi
 echo " AL  paths   : data=${AL_DATA_DIR} | csv=${AL_CSV} | lp=${AL_LP_OUT_DIR}"
 echo " RND paths   : data=${RND_DATA_DIR} | csv=${RND_CSV}"
 if [[ -n "${LOG_FILE}" ]]; then
@@ -361,6 +377,10 @@ if [[ "${ONLY}" == "both" || "${ONLY}" == "al" ]]; then
     --density-alpha "${DENSITY_ALPHA}" \
     --hybrid-pool-mult "${HYBRID_POOL_MULT}" \
     --lp-arch "${LP_ARCH}" \
+    --tabpfn-version "${TABPFN_VERSION}" \
+    --tabpfn-backend "${TABPFN_BACKEND}" \
+    --tabpfn-feature-set "${TABPFN_FEATURE_SET}" \
+    --tabpfn-oof-folds "${TABPFN_OOF_FOLDS}" \
     --lp-folds "${LP_FOLDS}" \
     --lp-epochs "${LP_EPOCHS}" \
     --seed "${SEED}"

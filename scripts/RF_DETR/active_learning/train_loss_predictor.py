@@ -1858,6 +1858,23 @@ def train_and_evaluate(
 
     # --- Global Out-Of-Fold evaluation on train+val ---
     valid_oof = np.isfinite(oof_preds[:, 0])
+    oof_npz_out = out_dir / "oof_predictions.npz"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        oof_npz_out,
+        image_ids=np.array(tv["image_ids"]),
+        splits=np.array(tv["splits_str"]),
+        split_ids=tv["split_ids"].astype(np.int64),
+        pred_loss_total=oof_preds[:, 0].astype(np.float32),
+        pred_loss_box=oof_preds[:, 1].astype(np.float32),
+        pred_loss_cls=oof_preds[:, 2].astype(np.float32),
+        pred_loss_dfl=oof_preds[:, 3].astype(np.float32),
+        y_loss_total_true=tv["y_mat"][:, 0].astype(np.float32),
+        y_loss_box_true=tv["y_mat"][:, 1].astype(np.float32),
+        y_loss_cls_true=tv["y_mat"][:, 2].astype(np.float32),
+        y_loss_dfl_true=tv["y_mat"][:, 3].astype(np.float32),
+    )
+
     oof_rho_total = spearmanr_score(tv["y_mat"][valid_oof, 0], oof_preds[valid_oof, 0])
     oof_rho_box = spearmanr_score(tv["y_mat"][valid_oof, 1], oof_preds[valid_oof, 1])
     oof_rho_cls = spearmanr_score(tv["y_mat"][valid_oof, 2], oof_preds[valid_oof, 2])

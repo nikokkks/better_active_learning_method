@@ -41,13 +41,26 @@ DENSITY_ALPHA="0.50"   # Weight on z(log1p(rf_soft_obj_count)) to fix 1-object b
 HYBRID_POOL_MULT=4     # Candidate multiplier before k-Center diversity (e.g. 4 -> Top-400 -> 100)
 SEED=42
 RFDETR_MODEL="nano"    # nano | small | base | medium | large
-RFDETR_EPOCHS=300
+RFDETR_EPOCHS=100
 RFDETR_BATCH=8
-RFDETR_GRAD_ACCUM=3
-RFDETR_PATIENCE=15
+RFDETR_GRAD_ACCUM=2
+RFDETR_PATIENCE=35
+RFDETR_MIN_DELTA="0.0005"
 RFDETR_IMGSZ=0         # 0 = variant native resolution (384 nano, 512 small, 560 base)
-RFDETR_LR="1e-4"
-RFDETR_LR_ENCODER="1.5e-4"
+RFDETR_LR="8e-5"
+RFDETR_LR_ENCODER="1.0e-4"
+RFDETR_WEIGHT_DECAY="5e-4"
+RFDETR_LR_SCHEDULER="cosine"
+RFDETR_LR_MIN_FACTOR="0.01"
+RFDETR_WARMUP_EPOCHS="3.0"
+RFDETR_LR_VIT_LAYER_DECAY="0.80"
+RFDETR_LR_COMPONENT_DECAY="0.70"
+RFDETR_DROP_PATH="0.05"
+RFDETR_EMA_DECAY="0.994"
+RFDETR_EMA_TAU=100
+RFDETR_CLIP_MAX_NORM="0.1"
+RFDETR_AUG_PRESET="light"
+RFDETR_WORKERS=4
 LP_ARCH="tabpfn"           # tabpfn (TabPFN v3.5 Full-Fit train+val, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
 # Paramètres TabPFN v3.5 (utilisés quand --lp-arch tabpfn)
 TABPFN_BACKEND="local"     # local (tabpfn GPU/CPU) | client (tabpfn-client) | auto
@@ -98,8 +111,23 @@ Options:
   --hybrid-pool-mult M   Candidate multiplier before k-Center diversity in hybrid mode (default: 4)
   --epochs N             RF-DETR max training epochs per cycle (default: 100)
   --batch N              RF-DETR per-step batch size (default: 8)
-  --grad-accum N         RF-DETR gradient accumulation steps (default: 2)
-  --patience N           RF-DETR early stopping patience (default: 15)
+  --grad-accum N         RF-DETR gradient accumulation steps (default: 2 -> effective batch 16)
+  --patience N           RF-DETR early stopping patience (default: 35)
+  --min-delta D          RF-DETR minimum mAP50-95 delta to reset early stopping (default: 0.0005)
+  --lr LR                RF-DETR decoder/head learning rate (default: 8e-5)
+  --lr-encoder LR        RF-DETR DINOv2 encoder learning rate (default: 1.0e-4)
+  --weight-decay WD      RF-DETR AdamW weight decay (default: 5e-4)
+  --lr-scheduler NAME    RF-DETR LR schedule: cosine (default) | step
+  --lr-min-factor F      RF-DETR cosine final LR factor (default: 0.01)
+  --warmup-epochs W      RF-DETR linear warmup epochs (default: 3.0)
+  --lr-vit-layer-decay D RF-DETR ViT layer-wise LR decay (default: 0.80)
+  --lr-component-decay D RF-DETR component LR decay (default: 0.70)
+  --drop-path P          RF-DETR stochastic depth drop path (default: 0.05)
+  --ema-decay D          RF-DETR EMA decay (default: 0.994)
+  --ema-tau T            RF-DETR EMA warmup steps (default: 100)
+  --clip-max-norm C      RF-DETR gradient clipping max L2 norm (default: 0.1)
+  --aug-preset NAME      RF-DETR train augmentation preset: default | light (default) | medium | medium_no_erase | strong
+  --workers N            RF-DETR dataloader workers (default: 4)
   --imgsz N              Optional square resolution override; 0 = native (default: 0)
   --lp-arch NAME         Loss Predictor: tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp | ens_b_lse | legacy_bignet
   --tabpfn-version VER   TabPFN version: v3.5 (défaut) | v3.5-fast | v3 | v2.5
@@ -143,6 +171,21 @@ while [[ $# -gt 0 ]]; do
     --batch)           RFDETR_BATCH="$2"; shift 2 ;;
     --grad-accum)      RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)        RFDETR_PATIENCE="$2"; shift 2 ;;
+    --min-delta)       RFDETR_MIN_DELTA="$2"; shift 2 ;;
+    --lr)              RFDETR_LR="$2"; shift 2 ;;
+    --lr-encoder)      RFDETR_LR_ENCODER="$2"; shift 2 ;;
+    --weight-decay)    RFDETR_WEIGHT_DECAY="$2"; shift 2 ;;
+    --lr-scheduler)    RFDETR_LR_SCHEDULER="$2"; shift 2 ;;
+    --lr-min-factor)   RFDETR_LR_MIN_FACTOR="$2"; shift 2 ;;
+    --warmup-epochs)   RFDETR_WARMUP_EPOCHS="$2"; shift 2 ;;
+    --lr-vit-layer-decay) RFDETR_LR_VIT_LAYER_DECAY="$2"; shift 2 ;;
+    --lr-component-decay) RFDETR_LR_COMPONENT_DECAY="$2"; shift 2 ;;
+    --drop-path)       RFDETR_DROP_PATH="$2"; shift 2 ;;
+    --ema-decay)       RFDETR_EMA_DECAY="$2"; shift 2 ;;
+    --ema-tau)         RFDETR_EMA_TAU="$2"; shift 2 ;;
+    --clip-max-norm)   RFDETR_CLIP_MAX_NORM="$2"; shift 2 ;;
+    --aug-preset)      RFDETR_AUG_PRESET="$2"; shift 2 ;;
+    --workers)         RFDETR_WORKERS="$2"; shift 2 ;;
     --imgsz)           RFDETR_IMGSZ="$2"; shift 2 ;;
     --lp-arch)             LP_ARCH="$2"; shift 2 ;;
     --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
@@ -225,7 +268,7 @@ echo " Data dir:    ${DATA_DIR} | Mode: ${MODE_DESC}"
 echo " Run name:    ${RUN_NAME} | LP out: ${LP_OUT_DIR}"
 echo " Python:      ${PYTHON}"
 echo " Max cycles:  ${MAX_CYCLES} (0 = continu jusqu'à épuisement du pool ${POOL_SPLIT})"
-echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}, imgsz=${RFDETR_IMGSZ}"
+echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE} (min_delta=${RFDETR_MIN_DELTA}), lr=${RFDETR_LR}/${RFDETR_LR_ENCODER}, sched=${RFDETR_LR_SCHEDULER}(warmup=${RFDETR_WARMUP_EPOCHS}, min=${RFDETR_LR_MIN_FACTOR}), wd=${RFDETR_WEIGHT_DECAY}, drop_path=${RFDETR_DROP_PATH}, ema=${RFDETR_EMA_DECAY}@${RFDETR_EMA_TAU}, aug=${RFDETR_AUG_PRESET}, imgsz=${RFDETR_IMGSZ}"
 if [[ "${STRATEGY}" == "random" ]]; then
   echo " Predictor:   SKIPPED (strategy=random baseline)"
 elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
@@ -266,7 +309,7 @@ while true; do
   echo "========================================================================"
 
   echo ""
-  echo "[$(timestamp)] [Cycle #${cycle} - Étape 1] Entraînement RF-DETR (${RFDETR_MODEL})..."
+  echo "[$(timestamp)] [Cycle #${cycle} - Étape 1] Entraînement RF-DETR (${RFDETR_MODEL}, ${RFDETR_LR_SCHEDULER}, aug=${RFDETR_AUG_PRESET})..."
   "${PYTHON}" scripts/RF_DETR/training/train_rf_detr.py \
     --data "${DATA_DIR}/data.yaml" \
     --model "${RFDETR_MODEL}" \
@@ -276,12 +319,35 @@ while true; do
     --grad-accum-steps "${RFDETR_GRAD_ACCUM}" \
     --lr "${RFDETR_LR}" \
     --lr-encoder "${RFDETR_LR_ENCODER}" \
+    --weight-decay "${RFDETR_WEIGHT_DECAY}" \
+    --lr-scheduler "${RFDETR_LR_SCHEDULER}" \
+    --lr-min-factor "${RFDETR_LR_MIN_FACTOR}" \
+    --warmup-epochs "${RFDETR_WARMUP_EPOCHS}" \
+    --lr-vit-layer-decay "${RFDETR_LR_VIT_LAYER_DECAY}" \
+    --lr-component-decay "${RFDETR_LR_COMPONENT_DECAY}" \
+    --drop-path "${RFDETR_DROP_PATH}" \
+    --ema-decay "${RFDETR_EMA_DECAY}" \
+    --ema-tau "${RFDETR_EMA_TAU}" \
+    --clip-max-norm "${RFDETR_CLIP_MAX_NORM}" \
     --patience "${RFDETR_PATIENCE}" \
+    --min-delta "${RFDETR_MIN_DELTA}" \
+    --aug-preset "${RFDETR_AUG_PRESET}" \
+    --workers "${RFDETR_WORKERS}" \
+    --pin-memory \
+    --persistent-workers \
     --seed "${SEED}" \
     --project runs/rf_detr/training \
     --name "${RUN_NAME}" \
     --exist-ok \
     --best-out "runs/rf_detr/training/best_${RUN_NAME}.pth"
+
+  # Archive par cycle les courbes d'époques RF-DETR pour ne pas les écraser au cycle suivant
+  if [[ -f "runs/rf_detr/training/${RUN_NAME}/metrics.csv" ]]; then
+    cp -f "runs/rf_detr/training/${RUN_NAME}/metrics.csv" "runs/rf_detr/training/${RUN_NAME}/cycle_${cycle}_metrics.csv"
+  fi
+  if [[ -f "runs/rf_detr/training/${RUN_NAME}/best_epoch_summary.json" ]]; then
+    cp -f "runs/rf_detr/training/${RUN_NAME}/best_epoch_summary.json" "runs/rf_detr/training/${RUN_NAME}/cycle_${cycle}_best_epoch_summary.json"
+  fi
 
   if [[ "${STRATEGY}" == "random" ]]; then
     echo ""
@@ -373,7 +439,14 @@ while true; do
         --seed "${SEED}"
         --metrics-csv "${METRICS_CSV}"
       )
+      if (( FROZEN_TEST_MODE == 1 )) && [[ -f "${TEST_EVAL_NPZ}" ]]; then
+        tabpfn_args+=(--extra-eval-npz "${TEST_EVAL_NPZ}")
+      fi
       "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py "${tabpfn_args[@]}"
+
+      # Archive par cycle les plots et prédictions TabPFN v3.5
+      mkdir -p "${LP_OUT_DIR}/cycle_${cycle}"
+      cp -f "${LP_OUT_DIR}"/*.png "${LP_OUT_DIR}"/*.csv "${LP_OUT_DIR}/history_and_metrics.json" "${LP_OUT_DIR}/cycle_${cycle}/" 2>/dev/null || true
     else
       echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Entraînement du prédicteur de loss Shift-Proof (${LP_ARCH}, ${LP_FOLDS}-fold -> ${POOL_SPLIT})..."
       lp_args=(

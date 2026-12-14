@@ -58,12 +58,27 @@ N_SELECT=200
 VAL_RATIO="0.0"
 SEED=42
 
-# Hyperparamètres détecteur RF-DETR
+# Hyperparamètres détecteur RF-DETR (recette convergée issue des smoke tests : Cosine + Warmup + WD + DropPath + Light Aug)
 RFDETR_MODEL="nano"
-RFDETR_EPOCHS=300
+RFDETR_EPOCHS=100
 RFDETR_BATCH=8
 RFDETR_GRAD_ACCUM=2
-RFDETR_PATIENCE=15
+RFDETR_PATIENCE=35
+RFDETR_MIN_DELTA="0.0005"
+RFDETR_LR="8e-5"
+RFDETR_LR_ENCODER="1.0e-4"
+RFDETR_WEIGHT_DECAY="5e-4"
+RFDETR_LR_SCHEDULER="cosine"
+RFDETR_LR_MIN_FACTOR="0.01"
+RFDETR_WARMUP_EPOCHS="3.0"
+RFDETR_LR_VIT_LAYER_DECAY="0.80"
+RFDETR_LR_COMPONENT_DECAY="0.70"
+RFDETR_DROP_PATH="0.05"
+RFDETR_EMA_DECAY="0.994"
+RFDETR_EMA_TAU=100
+RFDETR_CLIP_MAX_NORM="0.1"
+RFDETR_AUG_PRESET="light"
+RFDETR_WORKERS=4
 
 # Hyperparamètres Loss Predictor (TabPFN v3.5 Full-Fit par défaut) & Dispatch Hybrid
 LP_ARCH="tabpfn"
@@ -102,12 +117,27 @@ Protocole dataset & acquisition :
   --val-ratio R          Part envoyée vers val (défaut: 0.0 -> val fixe anti-biais)
   --seed N               Graine aléatoire partagée AL & Random (défaut: 42)
 
-Détecteur & Prédicteur Shift-Proof :
+Détecteur RF-DETR (bonnes pratiques de convergence) & Prédicteur TabPFN v3.5 :
   --model NAME           Variante RF-DETR : nano | small | base | medium | large (défaut: nano)
-  --epochs N             Époques max RF-DETR par cycle (défaut: 300)
+  --epochs N             Époques max RF-DETR par cycle (défaut: 100)
   --batch N              Batch size RF-DETR (défaut: 8)
   --grad-accum N         Gradient accumulation steps (défaut: 2 -> batch effectif 16)
-  --patience N           Early stopping patience (défaut: 15)
+  --patience N           Early stopping patience (défaut: 35)
+  --min-delta D          Delta min mAP50-95 pour early stopping (défaut: 0.0005)
+  --lr LR                Learning rate tête/décodeur (défaut: 8e-5)
+  --lr-encoder LR        Learning rate encodeur DINOv2 (défaut: 1.0e-4)
+  --weight-decay WD      Weight decay AdamW (défaut: 5e-4)
+  --lr-scheduler NAME    Scheduler LR : cosine (défaut) | step
+  --lr-min-factor F      Facteur LR final cosine (défaut: 0.01)
+  --warmup-epochs W      Warmup linéaire en époques (défaut: 3.0)
+  --lr-vit-layer-decay D Layer-wise LR decay ViT (défaut: 0.80)
+  --lr-component-decay D Component LR decay (défaut: 0.70)
+  --drop-path P          Stochastic depth drop_path (défaut: 0.05)
+  --ema-decay D          EMA decay (défaut: 0.994)
+  --ema-tau T            EMA warmup steps (défaut: 100)
+  --clip-max-norm C      Gradient clipping L2 norm (défaut: 0.1)
+  --aug-preset NAME      Augmentation train : light (défaut) | default | medium | medium_no_erase | strong
+  --workers N            Dataloader workers (défaut: 4)
   --lp-arch NAME         Loss Predictor : tabpfn (TabPFN v3.5 Full-Fit, défaut) | shift_proof_ens | residual_mlp
   --tabpfn-version VER   Version TabPFN : v3.5 (défaut) | v3.5-fast | v3 | v2.5
   --tabpfn-backend NAME  Backend TabPFN : local (défaut) | client | auto
@@ -152,6 +182,21 @@ while [[ $# -gt 0 ]]; do
     --batch)            RFDETR_BATCH="$2"; shift 2 ;;
     --grad-accum)       RFDETR_GRAD_ACCUM="$2"; shift 2 ;;
     --patience)         RFDETR_PATIENCE="$2"; shift 2 ;;
+    --min-delta)        RFDETR_MIN_DELTA="$2"; shift 2 ;;
+    --lr)               RFDETR_LR="$2"; shift 2 ;;
+    --lr-encoder)       RFDETR_LR_ENCODER="$2"; shift 2 ;;
+    --weight-decay)     RFDETR_WEIGHT_DECAY="$2"; shift 2 ;;
+    --lr-scheduler)     RFDETR_LR_SCHEDULER="$2"; shift 2 ;;
+    --lr-min-factor)    RFDETR_LR_MIN_FACTOR="$2"; shift 2 ;;
+    --warmup-epochs)    RFDETR_WARMUP_EPOCHS="$2"; shift 2 ;;
+    --lr-vit-layer-decay) RFDETR_LR_VIT_LAYER_DECAY="$2"; shift 2 ;;
+    --lr-component-decay) RFDETR_LR_COMPONENT_DECAY="$2"; shift 2 ;;
+    --drop-path)        RFDETR_DROP_PATH="$2"; shift 2 ;;
+    --ema-decay)        RFDETR_EMA_DECAY="$2"; shift 2 ;;
+    --ema-tau)          RFDETR_EMA_TAU="$2"; shift 2 ;;
+    --clip-max-norm)    RFDETR_CLIP_MAX_NORM="$2"; shift 2 ;;
+    --aug-preset)       RFDETR_AUG_PRESET="$2"; shift 2 ;;
+    --workers)          RFDETR_WORKERS="$2"; shift 2 ;;
     --lp-arch)             LP_ARCH="$2"; shift 2 ;;
     --tabpfn-version)      TABPFN_VERSION="$2"; shift 2 ;;
     --tabpfn-backend)      TABPFN_BACKEND="$2"; shift 2 ;;
@@ -204,6 +249,7 @@ RND_DATA_DIR="data_bench_random${SUFFIX}"
 AL_RUN_NAME="rf_detr_bench_al${SUFFIX}"
 RND_RUN_NAME="rf_detr_bench_random${SUFFIX}"
 AL_LP_OUT_DIR="runs/rf_detr/lp_bench_al${SUFFIX}"
+PLOTS_OUT_DIR="runs/rf_detr/benchmark_plots${SUFFIX}"
 AL_CSV="performances_bench_al${SUFFIX}.csv"
 RND_CSV="performances_bench_random${SUFFIX}.csv"
 
@@ -247,7 +293,7 @@ echo " Benchmark RF-DETR (${RFDETR_MODEL}) — Active Learning vs Random"
 echo " Mode        : ${MODE} (${CYCLES} cycles à exécuter | cible: ${ONLY})"
 echo " Tag         : ${TAG:-<base>}"
 echo " Protocole   : train=${N_TRAIN}, val=${N_VAL} (val_ratio=${VAL_RATIO}), test=${N_TEST} (gelé), +${N_SELECT}/cycle, seed=${SEED}"
-echo " Détecteur   : epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE}"
+echo " Détecteur   : epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD_ACCUM}, patience=${RFDETR_PATIENCE} (min_delta=${RFDETR_MIN_DELTA}), lr=${RFDETR_LR}/${RFDETR_LR_ENCODER}, ${RFDETR_LR_SCHEDULER}(warmup=${RFDETR_WARMUP_EPOCHS}), wd=${RFDETR_WEIGHT_DECAY}, drop_path=${RFDETR_DROP_PATH}, ema=${RFDETR_EMA_DECAY}, aug=${RFDETR_AUG_PRESET}"
 if [[ "${LP_ARCH}" == "tabpfn" ]]; then
   echo " Prédicteur  : TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 1x Full-Fit 100% train+val, feat=${TABPFN_FEATURE_SET}), hybrid(mult=${HYBRID_POOL_MULT}, ucb=${UCB_KAPPA}, density=${DENSITY_ALPHA})"
 else
@@ -255,6 +301,7 @@ else
 fi
 echo " AL  paths   : data=${AL_DATA_DIR} | csv=${AL_CSV} | lp=${AL_LP_OUT_DIR}"
 echo " RND paths   : data=${RND_DATA_DIR} | csv=${RND_CSV}"
+echo " Plots dir   : ${PLOTS_OUT_DIR}"
 if [[ -n "${LOG_FILE}" ]]; then
   echo " Log file    : ${LOG_FILE}"
 fi
@@ -366,6 +413,21 @@ if [[ "${ONLY}" == "both" || "${ONLY}" == "al" ]]; then
     --batch "${RFDETR_BATCH}" \
     --grad-accum "${RFDETR_GRAD_ACCUM}" \
     --patience "${RFDETR_PATIENCE}" \
+    --min-delta "${RFDETR_MIN_DELTA}" \
+    --lr "${RFDETR_LR}" \
+    --lr-encoder "${RFDETR_LR_ENCODER}" \
+    --weight-decay "${RFDETR_WEIGHT_DECAY}" \
+    --lr-scheduler "${RFDETR_LR_SCHEDULER}" \
+    --lr-min-factor "${RFDETR_LR_MIN_FACTOR}" \
+    --warmup-epochs "${RFDETR_WARMUP_EPOCHS}" \
+    --lr-vit-layer-decay "${RFDETR_LR_VIT_LAYER_DECAY}" \
+    --lr-component-decay "${RFDETR_LR_COMPONENT_DECAY}" \
+    --drop-path "${RFDETR_DROP_PATH}" \
+    --ema-decay "${RFDETR_EMA_DECAY}" \
+    --ema-tau "${RFDETR_EMA_TAU}" \
+    --clip-max-norm "${RFDETR_CLIP_MAX_NORM}" \
+    --aug-preset "${RFDETR_AUG_PRESET}" \
+    --workers "${RFDETR_WORKERS}" \
     --max-cycles "${CYCLES}" \
     --n-select "${N_SELECT}" \
     --val-ratio "${VAL_RATIO}" \
@@ -409,6 +471,21 @@ if [[ "${ONLY}" == "both" || "${ONLY}" == "random" ]]; then
     --batch "${RFDETR_BATCH}" \
     --grad-accum "${RFDETR_GRAD_ACCUM}" \
     --patience "${RFDETR_PATIENCE}" \
+    --min-delta "${RFDETR_MIN_DELTA}" \
+    --lr "${RFDETR_LR}" \
+    --lr-encoder "${RFDETR_LR_ENCODER}" \
+    --weight-decay "${RFDETR_WEIGHT_DECAY}" \
+    --lr-scheduler "${RFDETR_LR_SCHEDULER}" \
+    --lr-min-factor "${RFDETR_LR_MIN_FACTOR}" \
+    --warmup-epochs "${RFDETR_WARMUP_EPOCHS}" \
+    --lr-vit-layer-decay "${RFDETR_LR_VIT_LAYER_DECAY}" \
+    --lr-component-decay "${RFDETR_LR_COMPONENT_DECAY}" \
+    --drop-path "${RFDETR_DROP_PATH}" \
+    --ema-decay "${RFDETR_EMA_DECAY}" \
+    --ema-tau "${RFDETR_EMA_TAU}" \
+    --clip-max-norm "${RFDETR_CLIP_MAX_NORM}" \
+    --aug-preset "${RFDETR_AUG_PRESET}" \
+    --workers "${RFDETR_WORKERS}" \
     --max-cycles "${CYCLES}" \
     --n-select "${N_SELECT}" \
     --val-ratio "${VAL_RATIO}" \
@@ -455,7 +532,37 @@ if n >= 2:
     print("-" * len(header))
     print(f"Gain net C1 -> C{n} (mAP50-95) : AL = {a_gain:+.2f} pts | Random = {r_gain:+.2f} pts | Avantage AL = {a_gain - r_gain:+.2f} pts")
 PYEOF
-  echo "============================================================================"
+  echo ""
+  echo "[$(timestamp)] === Génération automatique des plots comparatifs -> ${PLOTS_OUT_DIR}/ ==="
+  PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
+  if [[ "${LP_ARCH}" != "tabpfn" ]]; then
+    PRED_LBL="${LP_ARCH} + Hybrid"
+  fi
+  if [[ -z "${MPLCONFIGDIR:-}" && ! -w "${HOME}" ]]; then
+    export MPLCONFIGDIR="/tmp/matplotlib"
+  fi
+  run_cmd "${PYTHON}" scripts/RF_DETR/plot_benchmark_results.py \
+    --al-csv "${AL_CSV}" \
+    --random-csv "${RND_CSV}" \
+    --al-train-dir "runs/rf_detr/training/${AL_RUN_NAME}" \
+    --random-train-dir "runs/rf_detr/training/${RND_RUN_NAME}" \
+    --predictor-label "${PRED_LBL}" \
+    --out-dir "${PLOTS_OUT_DIR}"
+fi
+
+# En mode dry-run, affiche aussi la commande de plotting finale
+if (( DRY_RUN == 1 )); then
+  PRED_LBL="TabPFN ${TABPFN_VERSION} + Hybrid"
+  if [[ "${LP_ARCH}" != "tabpfn" ]]; then
+    PRED_LBL="${LP_ARCH} + Hybrid"
+  fi
+  run_cmd "${PYTHON}" scripts/RF_DETR/plot_benchmark_results.py \
+    --al-csv "${AL_CSV}" \
+    --random-csv "${RND_CSV}" \
+    --al-train-dir "runs/rf_detr/training/${AL_RUN_NAME}" \
+    --random-train-dir "runs/rf_detr/training/${RND_RUN_NAME}" \
+    --predictor-label "${PRED_LBL}" \
+    --out-dir "${PLOTS_OUT_DIR}"
 fi
 
 echo "[$(timestamp)] Benchmark terminé avec succès !"

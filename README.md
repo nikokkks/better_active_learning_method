@@ -2,235 +2,250 @@
 
 # 🎯 Better Active Learning Method — Object Detection
 
-**Active Learning *Shift-Proof* en boucle fermée par prédiction de loss multi-modale pour la détection d'objets (`RF-DETR` & `YOLOv12`) sur PASCAL VOC 2007.**
+**Active Learning en boucle fermée piloté par prédiction de loss via `TabPFN v3.5` (Full-Fit unique sur `train+val`) pour la détection d'objets (`RF-DETR` & `YOLOv12`) sur PASCAL VOC 2007.**
 
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-CUDA-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![RF-DETR](https://img.shields.io/badge/RF--DETR-DINOv2%20Nano-6D28D9?style=for-the-badge)](scripts/RF_DETR/README.md)
-[![Benchmark](https://img.shields.io/badge/Benchmark-9%20Cycles%20%7C%20400→2000%20imgs-0284C7?style=for-the-badge)](#protocole-expérimental-anti-biais-4-split-frozen-test)
+[![TabPFN](https://img.shields.io/badge/Loss%20Predictor-TabPFN%20v3.5%20Full--Fit-DC2626?style=for-the-badge)](#-comparaison-des-prédicteurs-de-loss--tabpfn-v35-vs-shift-proof-dl)
+[![Benchmark](https://img.shields.io/badge/Benchmark-4%20Cycles%20appariés%20%2B%20AL%20C5-0284C7?style=for-the-badge)](#protocole-expérimental-anti-biais-4-split-frozen-test)
 
-[![Win Rate](https://img.shields.io/badge/Cycles%20d'acquisition%20gagnés-8%2F8%20(p%3D0.0078)-059669?style=flat-square)](#comparaison-cycle-par-cycle-c1--c9)
-[![Peak mAP50-95](https://img.shields.io/badge/Pic%20mAP50--95%20(C8)-74.38%25%20%7C%20%2B1.57%20pt%20vs%20Random-6D28D9?style=flat-square)](#comparaison-cycle-par-cycle-c1--c9)
-[![Label Efficiency](https://img.shields.io/badge/Économie%20d'annotation-−400%20imgs%20%2F%20−26.2%25%20boîtes-0284C7?style=flat-square)](#efficacité-dannotation-label--box-efficiency)
-[![Per-Class](https://img.shields.io/badge/Classes%20gagnées%20(C2→C9)-17%2F20%20mAP50--95%20%7C%2015%2F20%20mAP75-D97706?style=flat-square)](#analyse-par-classe-20-classes-pascal-voc-2007)
+[![Win Rate](https://img.shields.io/badge/Cycles%20d'acquisition%20gagnés%20(C2→C4)-3%2F3%20(100%25)-059669?style=flat-square)](#comparaison-cycle-par-cycle-c1--c4-appariés--c5-al)
+[![Latest AL](https://img.shields.io/badge/Dernier%20checkpoint%20AL%20(C5%20%7C%20800%20imgs)-68.83%25%20mAP50--95%20%7C%2086.78%25%20mAP50-6D28D9?style=flat-square)](#comparaison-cycle-par-cycle-c1--c4-appariés--c5-al)
+[![Box Efficiency](https://img.shields.io/badge/Économie%20de%20boîtes%20(C4)-−100%20boîtes%20(−7.9%25)%20%7C%20−68%20FN-0284C7?style=flat-square)](#efficacité-par-boîte-annotée--qualité-de-convergence)
+[![TabPFN Gain](https://img.shields.io/badge/TabPFN%20v3.5%20vs%20DL%20(Pool%205963)-ρ%3D0.739%20vs%200.560%20(%2B0.179)-DC2626?style=flat-square)](#-comparaison-des-prédicteurs-de-loss--tabpfn-v35-vs-shift-proof-dl)
 
 <br/>
 
-[🏆 Benchmark 9 Cycles](#-benchmark-comparatif-sur-9-cycles--active-learning-vs-random) •
-[⚡ Économie d'annotation](#efficacité-dannotation-label--box-efficiency) •
+[🏆 Benchmark AL vs Random](#-benchmark-actuel--active-learning-tabpfn-v35-vs-random) •
+[⚡ Convergence & Boîtes](#efficacité-par-boîte-annotée--qualité-de-convergence) •
 [📊 Analyse par classe](#analyse-par-classe-20-classes-pascal-voc-2007) •
-[🔮 Prédicteur Shift-Proof](#robustesse-du-prédicteur-de-loss-shift-proof-ens_c_lse) •
-[🧠 Architecture](#-architecture--méthodologie-shift-proof) •
+[🔮 TabPFN v3.5 vs DL](#-comparaison-des-prédicteurs-de-loss--tabpfn-v35-vs-shift-proof-dl) •
+[🧠 Architecture](#-architecture--méthodologie) •
 [📁 Structure](#-structure-du-dépôt) •
 [🔧 Installation](#-installation) •
-[🚀 Reproduction](#-reproduire-le-benchmark)
+[🚀 Reproduction](#-reproduire-les-expériences)
 
 </div>
 
 ---
 
-## ✨ Synthèse des résultats (9 cycles — 400 → 2 000 images labellisées)
+## ✨ Synthèse des résultats actuels
 
-Évaluation impartiale sur un **jeu de test gelé de 2 000 images (5 024 objets, 20 classes)**, à architecture et hyperparamètres rigoureusement identiques (**RF-DETR Nano 384 px**, `seed=42`, `+200` images/cycle) :
+Évaluation impartiale sur un **jeu de test gelé de 2 000 images (`5 024` objets, `20` classes PASCAL VOC 2007)**, à split initial (`seed=42`) et recette de convergence **RF-DETR Nano (`384 px`)** strictement identiques (`+100` images/cycle `pool → train`, validation i.i.d. fixe de `200` images) :
 
 <div align="center">
 
-| 🏆 `mAP50-95` (Régularité & Pic) | 🎯 `mAP50` & `mAP75` (Haute IoU) | 🔎 Objets manqués & Queue difficile | ⚡ Économie & Domination par classe |
+| 🏆 Benchmark AL vs Random (`C2→C4`, 3 cycles d'acq.) | 🔎 Objets manqués & Queue difficile (`C2→C4`) | 🚀 Progression Active Learning (`C1 → C5`, `800` imgs) | 🔮 Prédicteur `TabPFN v3.5` (Full-Fit unique) |
 | :---: | :---: | :---: | :---: |
-| **`8 / 8`** cycles d'acquisition gagnés | **`8 / 8`** gagnés sur `mAP50` & `mAP75` | **`−85` FN / cycle** en moyenne (`7/8`) | **`−400` images** (AL C7 > RND C9) |
-| Pic C8 : **`74.38%`** vs `73.32%` max | Pic `mAP50` : **`90.83%`** *(seul AL > 90%)* | Min FN : **`380`** (C6) / **`392`** (C9) | **`−26.2%` boîtes** (`3 172` vs `4 301`) |
-| Écart moy. C2→C9 : **`+1.11 pt`** *(p=0.0078)* | Pic `mAP75` : **`82.23%`** (**`+1.25 pt`** moy.) | **`8 / 8`** sur `Loss p90` (**`−0.23`** moy.) | **`17 / 20`** classes gagnées (`C2→C9`) |
+| **`3 / 3` (100 %)** gagnés sur `mAP50-95`, `mAP50` & `F1` | **`3 / 3`** gagnés sur `FN @0.25` (**`−46.3` FN/cycle** moy.) | **`68.83%`** `mAP50-95` (**`+5.63 pts`** vs C1) | **`ρ = 0.739`** vs `0.560` DL (**`+0.179`**) sur pool `5 963` |
+| Écart moy. `C2→C4` : **`+0.21 pt`** `mAP50-95` · **`+0.40 pt`** `mAP50` | **`−68` FN** à C4 (`474` vs `542`) · **`466` FN** à C5 | **`86.78%`** `mAP50` · **`75.35%`** `mAP75` · **`80.96%`** `F1` | **`ρ = 0.644 → 0.705`** & **`NDCG@20 = 0.766`** en boucle |
+| **`+0.71 pt`** moy. `F1` · **`+0.29 pt`** moy. `mAP75` (`2/3`) | **`3 / 3`** gagnés sur `Loss p90` (**`−0.130`** moy.) | **`−100` boîtes `train` (`−7.9%`)** à C4 vs Random | **1 seul fit GPU (`~49 s`)** · **zéro K-Fold** · **`77.5%`** cov. `q10-q90` |
 
 </div>
 
 > [!IMPORTANT]
-> **Supériorité statistiquement significative sur l'intégralité de la courbe :** dès la toute première acquisition (Cycle 2) et jusqu'au Cycle 9 (`2 000` images labellisées), l'Active Learning Shift-Proof surpasse Random sur **8 cycles d'acquisition consécutifs sur 8 (100 %)** simultanément sur **`mAP50-95`**, **`mAP50`**, **`mAP75`**, **`F1`** et **`Loss p90`** (test de Wilcoxon apparié **`p = 0.0078`**, t-test apparié **`p = 0.00013`** sur `mAP50-95`).
+> **Résultats actuels en date du benchmark `tabpfn_4add` :**
+> 1. **Benchmark apparié `C1 → C4` (`400 → 700` images labellisées, `+100`/cycle) :** l'Active Learning (`TabPFN v3.5` Full-Fit + `hybrid`) bat Random sur **100 % des cycles d'acquisition (`3/3`)** simultanément sur **`mAP50-95`**, **`mAP50`**, **`F1`**, **`FN @0.25`** et **`Loss p90`**, tout en annotant **`−100` boîtes de moins (`−7.9%`)** à budget d'images égal (`1 161` vs `1 261` boîtes au Cycle 4).
+> 2. **Poursuite en cours (`--mode resume`) :** le **Cycle 5 Active Learning (`800` images labellisées, `600 train + 200 val`)** est complété et atteint **`68.83%` `mAP50-95`**, **`86.78%` `mAP50`**, **`75.35%` `mAP75`**, **`80.96%` `F1`** et **`466` FN** (`Loss p90 = 5.453`), tandis que les cycles suivants (`AL C6+` et `Random C5+`) poursuivent l'extension du benchmark.
+> 3. **Saut qualitatif du prédicteur de loss :** le passage du prédicteur Deep Learning K-Fold (`train_loss_predictor.py`, `ENS_C_LSE`) à un **unique Full-Fit local de `TabPFN v3.5`** sur 100 % de `train+val` (`train_loss_predictor_tabpfn.py`) améliore massivement le ranking sur le pool non labellisé (**Spearman `ρ = 0.560 → 0.739`**, **`+0.179`** ; **Kendall `τ = 0.393 → 0.559`** ; **NDCG@20% `0.735 → 0.774`** ; **Top-100 true loss `+0.261`**).
 
 ---
 
-## 🏆 Benchmark comparatif sur 9 cycles — Active Learning vs Random
+## 🏆 Benchmark actuel — Active Learning (`TabPFN v3.5`) vs Random
 
 ### Protocole expérimental anti-biais (4-Split Frozen-Test)
 
-Pour éliminer les biais méthodologiques classiques de l'Active Learning (*pool-shrinkage bias* sur le test et pollution de la validation par des outliers), les deux benchmarks partagent un **protocole 4-split strictement identique** sur **PASCAL VOC 2007** (`9 963` images, `20` classes, `seed=42`) :
+Pour éliminer les biais méthodologiques classiques de l'Active Learning (*pool-shrinkage bias* sur le jeu de test et dérive de l'early stopping par pollution de la validation), les deux pipelines partagent un **protocole 4-split strictement identique** sur **PASCAL VOC 2007** (`9 963` images, `20` classes, `seed=42`) :
 
-| Paramètre du protocole | 🟣 Benchmark **Active Learning** | ⚪ Benchmark **Random (Baseline)** |
+| Paramètre du protocole | 🟣 Benchmark **Active Learning** (`tabpfn_4add`) | ⚪ Benchmark **Random** (`tabpfn_4add`) |
 | :--- | :--- | :--- |
-| **Détecteur & résolution** | `RF-DETR Nano` (DINOv2 Small, `384×384`, EMA, `lr=1e-4`, `lr_enc=1.5e-4`, `batch=8×2`, `patience=15`) | **Strictement identique** |
-| **Split initial (`seed=42`)** | `200` `train` (`523` boîtes) · `200` `val` fixe (`489` boîtes) · `7 563` `pool` (`18 604` boîtes) | **Strictement identique** |
-| **Jeu de test gelé (`test`)** | **`2 000` images** (`5 024` instances, 20/20 classes) — jamais touché par l'acquisition | **Strictement identique** |
-| **Validation (`val_ratio=0.0`)** | **`200` images i.i.d. fixes** — garantit un early stopping et une sélection de checkpoint impartiaux | **Strictement identique** |
-| **Horizon & budget** | **9 cycles** (`+200` images/cycle `pool → train`) : `400 → 2 000` images labellisées (`pool : 7 563 → 5 963`) | **Strictement identique** |
-| **Stratégie de sélection** | **`ENS_C_LSE` (10-Fold) + `hybrid`** : UCB (`κ=0.5`) + densité objets (`α=0.5`) → Top-4× (`800`) → k-Center (`200`) | **Tirage uniforme aléatoire** (`strategy=random`, `200` imgs/cycle) |
-| **Logs CSV vérifiés** | [`performances_bench_al.csv`](performances_bench_al.csv) · [par classe](performances_bench_al_per_class.csv) | [`performances_bench_random.csv`](performances_bench_random.csv) · [par classe](performances_bench_random_per_class.csv) |
+| **Détecteur & résolution** | `RF-DETR Nano` (DINOv2 Windowed Small, `384×384`, EMA `0.994`, `tau=100`, `multi_scale=per-batch`) | **Strictement identique** |
+| **Recette de convergence** | `epochs=100`, `batch=8×2=16`, `lr=3.2e-4`, `lr_enc=4.0e-4`, `wd=5e-4`, `cosine` (`min=0.01`, `warmup=3.0`), `vit_decay=0.80`, `comp_decay=0.70`, `drop_path=0.05`, `clip=0.1`, `aug=light`, `patience=35` (`min_delta=5e-4`) | **Strictement identique** |
+| **Split initial (`seed=42`)** | `200` `train` (`523` boîtes) · `200` `val` i.i.d. fixe (`489` boîtes) · `7 563` `pool` (`18 604` boîtes) | **Strictement identique** |
+| **Jeu de test gelé (`test`)** | **`2 000` images** (`5 024` instances GT, 20/20 classes) — jamais touché par l'acquisition | **Strictement identique** |
+| **Validation (`val_ratio=0.0`)** | **`200` images i.i.d. fixes** — early stopping et sélection EMA totalement impartiaux | **Strictement identique** |
+| **Acquisition & budget actuel** | `+100` images/cycle (`pool → train`) : **C1→C4** appariés (`400→700`) + **C5 AL** complété (`800`) | `+100` images/cycle (`pool → train`) : **C1→C4** (`400→700`, `C5+` en attente) |
+| **Stratégie de sélection** | **`TabPFN v3.5` (1× Full-Fit local sur `train+val`, 263 features Ultra-V2) + `hybrid`** : UCB (`κ=0.5`, std calibré `q10–q90`) + densité (`α=0.50`) → Top-4× (`400`) → k-Center (`100`) | **Tirage uniforme aléatoire** (`strategy=random`, `100` imgs/cycle) |
+| **Logs CSV vérifiés** | [`performances_bench_al_tabpfn_4add.csv`](performances_bench_al_tabpfn_4add.csv) · [par classe](performances_bench_al_tabpfn_4add_per_class.csv) | [`performances_bench_random_tabpfn_4add.csv`](performances_bench_random_tabpfn_4add.csv) · [par classe](performances_bench_random_tabpfn_4add_per_class.csv) |
 
 ---
 
-### Courbes d'apprentissage & Gains comparés (C1 → C9)
+### Courbes d'apprentissage & Gains comparés (`C1 → C4` appariés)
 
 <p align="center">
-  <img src="assets/benchmark_al_vs_random_curves.png" alt="Benchmark RF-DETR Nano sur 9 Cycles — Active Learning vs Random" width="100%" />
+  <img src="assets/benchmark_al_vs_random_curves.png" alt="Benchmark RF-DETR sur 4 Cycles (400 à 700 images) — Active Learning TabPFN v3.5 + Hybrid vs Random" width="100%" />
   <br/>
-  <em>Comparaison complète Active Learning (violet) vs Random Baseline (gris) sur les 9 cycles (400 → 2 000 images labellisées), évaluée sur le frozen test de 2 000 images (5 024 objets).</em>
+  <em>Comparaison Active Learning TabPFN v3.5 + Hybrid (violet) vs Random Baseline (gris) sur les 4 cycles appariés (400 → 700 images labellisées), évaluée sur le frozen test de 2 000 images (5 024 objets).</em>
 </p>
 
 ---
 
-### Comparaison cycle par cycle (C1 → C9)
+### Comparaison cycle par cycle (`C1 → C4` appariés + `C5` AL)
 
 Toutes les métriques ci-dessous sont mesurées sur le **même jeu de test gelé de 2 000 images** (`5 024` instances GT, 20 classes) :
 
 | Cycle | Budget (`train`+`val`) | `mAP50-95` (AL vs RND) | `Δ mAP50-95` | `mAP50` (AL vs RND) | `mAP75` (AL vs RND) | `Δ mAP75` | `F1` (AL vs RND) | `FN @0.25` *(↓)* | `Loss p90` *(↓)* | Boîtes `train` (AL vs RND) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **C1** *(init)* | `400` (`200+200`) | `60.64%` vs `62.31%` | *`−1.67 pt`* | `76.35%` vs `77.83%` | `67.16%` vs `68.60%` | *`−1.44 pt`* | `72.02%` vs `72.82%` | `793` vs `779` | `5.877` vs `5.866` | `523` vs `523` |
-| **C2** | `600` (`400+200`) | **`68.81%`** vs `67.64%` | **`+1.17 pt`** | **`85.17%`** vs `84.03%` | **`75.76%`** vs `74.92%` | **`+0.85 pt`** | **`79.91%`** vs `79.69%` | **`553`** vs `684` | **`5.396`** vs `5.483` | **`941`** vs `953` |
-| **C3** | `800` (`600+200`) | **`70.44%`** vs `69.23%` | **`+1.21 pt`** | **`87.09%`** vs `86.36%` | **`78.16%`** vs `76.27%` | **`+1.89 pt`** | **`81.50%`** vs `81.29%` | **`518`** vs `602` | **`5.395`** vs `5.494` | **`1 390`** vs `1 450` |
-| **C4** | `1 000` (`800+200`) | **`72.16%`** vs `71.03%` | **`+1.13 pt`** | **`88.77%`** vs `87.91%` | **`79.46%`** vs `78.54%` | **`+0.92 pt`** | **`82.90%`** vs `82.58%` | **`467`** vs `563` | **`5.164`** vs `5.511` | **`1 831`** vs `1 931` |
-| **C5** | `1 200` (`1000+200`) | **`72.60%`** vs `71.10%` | **`+1.50 pt`** | **`89.48%`** vs `88.09%` | **`80.14%`** vs `78.22%` | **`+1.92 pt`** | **`83.87%`** vs `82.84%` | **`464`** vs `585` | **`5.073`** vs `5.581` | **`2 304`** vs `2 383` |
-| **C6** | `1 400` (`1200+200`) | **`72.99%`** vs `71.72%` | **`+1.26 pt`** | **`89.31%`** vs `88.19%` | **`80.91%`** vs `79.20%` | **`+1.71 pt`** | **`83.27%`** vs `82.06%` | **`380`** vs `459` | **`4.975`** vs `5.238` | **`2 732`** vs `2 852` |
-| **C7** | `1 600` (`1400+200`) | **`73.60%`** vs `72.81%` | **`+0.79 pt`** | **`90.41%`** vs `89.50%` | **`80.70%`** vs `80.55%` | **`+0.16 pt`** | **`85.10%`** vs `83.77%` | `468` vs `461` | **`5.070`** vs `5.209` | **`3 172`** vs `3 338` |
-| **C8** *(pic)* | `1 800` (`1600+200`) | **`74.38%`** vs `72.82%` | **`+1.57 pt`** | **`90.83%`** vs `89.47%` | **`82.23%`** vs `79.80%` | **`+2.43 pt`** | **`85.12%`** vs `84.66%` | **`398`** vs `512` | **`4.910`** vs `5.263` | **`3 665`** vs `3 831` |
-| **C9** | `2 000` (`1800+200`) | **`73.59%`** vs `73.32%` | **`+0.27 pt`** | **`89.70%`** vs `89.23%` | **`81.19%`** vs `81.08%` | **`+0.11 pt`** | **`83.77%`** vs `83.64%` | **`392`** vs `455` | **`4.849`** vs `4.867` | **`4 155`** vs `4 301` |
-| **Moy. C2→C9** | *8 cycles d'acq.* | **`72.32%`** vs `71.21%` | **`+1.11 pt`** | **`88.84%`** vs `87.85%` | **`79.82%`** vs `78.57%` | **`+1.25 pt`** | **`83.18%`** vs `82.57%` | **`455`** vs `540` | **`5.054`** vs `5.280` | **AL < RND (8/8)** |
-| **Victoires AL** | *C2 → C9* | **`8 / 8` (100%)** | *p = 0.0078* | **`8 / 8` (100%)** | **`8 / 8` (100%)** | *p = 0.0078* | **`8 / 8` (100%)** | **`7 / 8` (−85/c)** | **`8 / 8` (−0.23)** | **`−146` boîtes (−3.4%)** |
+| **C1** *(init)* | `400` (`200+200`) | `63.20%` vs `62.82%` | `+0.38 pt` | `80.68%` vs `80.25%` | `69.14%` vs `68.87%` | `+0.28 pt` | `76.06%` vs `74.77%` | `812` vs `743` | `6.154` vs `6.198` | `523` vs `523` |
+| **C2** | `500` (`300+200`) | **`64.22%`** vs `64.12%` | **`+0.10 pt`** | **`81.52%`** vs `80.75%` | `71.01%` vs `71.47%` | `−0.45 pt` | **`75.68%`** vs `75.00%` | **`608`** vs `634` | **`5.718`** vs `5.722` | **`726`** vs `779` |
+| **C3** | `600` (`400+200`) | **`66.88%`** vs `66.40%` | **`+0.47 pt`** | **`84.50%`** vs `84.21%` | **`73.71%`** vs `72.63%` | **`+1.08 pt`** | **`79.65%`** vs `78.42%` | **`578`** vs `623` | **`5.658`** vs `5.940` | **`922`** vs `1 003` |
+| **C4** | `700` (`500+200`) | **`68.21%`** vs `68.15%` | **`+0.06 pt`** | **`85.81%`** vs `85.67%` | **`74.93%`** vs `74.70%` | **`+0.23 pt`** | **`80.00%`** vs `79.77%` | **`474`** vs `542` | **`5.550`** vs `5.655` | **`1 161`** vs `1 261` |
+| **Moy. C2→C4** | *3 cycles d'acq.* | **`66.44%`** vs `66.23%` | **`+0.21 pt`** | **`83.95%`** vs `83.54%` | **`73.22%`** vs `72.93%` | **`+0.29 pt`** | **`78.44%`** vs `77.73%` | **`553`** vs `600` | **`5.642`** vs `5.772` | **AL < RND (`3/3`)** |
+| **Victoires AL** | *C2 → C4* | **`3 / 3` (100%)** | *+0.21 pt moy.* | **`3 / 3` (100%)** | **`2 / 3` (67%)** | *+0.29 pt moy.* | **`3 / 3` (100%)** | **`3 / 3` (−46.3/c)** | **`3 / 3` (−0.130)** | **`−100` boîtes (−7.9%)** |
+| **C5** *(AL)* | `800` (`600+200`) | **`68.83%`** vs *en attente* | *—* | **`86.78%`** vs *—* | **`75.35%`** vs *—* | *—* | **`80.96%`** vs *—* | **`466`** vs *—* | **`5.453`** vs *—* | **`1 389`** vs *—* |
+
+> [!NOTE]
+> **Pourquoi le `F1` affiché peut être légèrement inférieur à `Precision` et `Recall` globaux :** les colonnes `precision`, `recall` et `f1` de `rf-detr` / `DetMetrics` sont des **moyennes macro sur les 20 classes** (`mean_c(P_c)`, `mean_c(R_c)`, `mean_c(F1_c)`). Par l'inégalité de Jensen, la moyenne des moyennes harmoniques par classe est toujours inférieure ou égale à la moyenne harmonique des moyennes macro dès que `P_c` et `R_c` varient d'une classe à l'autre.
 
 ---
 
-### Efficacité d'annotation (Label & Box Efficiency)
+### Efficacité par boîte annotée & Qualité de convergence
 
-L'intérêt opérationnel de l'Active Learning se mesure au **nombre d'images et de boîtes économisées pour atteindre (ou dépasser) la même performance** que l'échantillonnage aléatoire :
+<p align="center">
+  <img src="assets/benchmark_training_convergence.png" alt="Convergence d'entraînement RF-DETR au fil des cycles (AL C1-C5 vs Random C1-C4)" width="100%" />
+  <br/>
+  <em>Suivi de convergence RF-DETR Nano sur les cycles (AL plein C1→C5, Random pointillé C1→C4) : Validation EMA mAP50-95 (pic 73.4% à AL C5), train loss régulière et schedule Warmup (3 époques) + Cosine decay (lr = 3.2e-4 → 3.2e-6).</em>
+</p>
 
-| Palier de performance atteint | 🟣 Active Learning | ⚪ Random Baseline (pour tenter d'égaler) | 💰 Économie réalisée par AL |
+| Indicateur d'efficacité (C1 → C4 / C5) | 🟣 Active Learning (`TabPFN v3.5`) | ⚪ Random Baseline | 🎯 Bénéfice observé |
 | :--- | :--- | :--- | :--- |
-| **`~72.0%` mAP50-95** | **Cycle 4** : **`72.16%`** (`800` train · `1 831` boîtes) | **Cycle 6** : `71.72%` (`1 200` train · `2 852` boîtes) | **`−400` images train (−33.3 %)** · **`−1 021` boîtes (−35.8 %)** |
-| **`~73.0%` mAP50-95** | **Cycle 6** : **`72.99%`** (`1 200` train · `2 732` boîtes) | **Cycle 8** : `72.82%` (`1 600` train · `3 831` boîtes) | **`−400` images train (−25.0 %)** · **`−1 099` boîtes (−28.7 %)** |
-| **`> 73.3%` mAP50-95** *(fin Random)* | **Cycle 7** : **`73.60%`** (`1 400` train · `3 172` boîtes) | **Cycle 9** : `73.32%` (`1 800` train · `4 301` boîtes) | **`−400` images train (−22.2 %)** · **`−1 129` boîtes (−26.2 %)** |
-| **`> 90%` mAP50 / `> 82%` mAP75** | **Cycle 8** : **`74.38%`** / **`90.83%`** / **`82.23%`** | **Jamais atteint sur les 9 cycles** (max `73.32%` / `89.50%` / `81.08%`) | **`+1.07 pt` mAP50-95 / `+1.33 pt` mAP50 / `+1.15 pt` mAP75** au-dessus du plafond Random |
+| **Budget d'annotation boîtes à C4 (`500` imgs `train`)** | **`1 161` boîtes** (`2.32` boîtes/img) | `1 261` boîtes (`2.52` boîtes/img) | **`−100` boîtes à annoter (−7.9 %)** à performances supérieures |
+| **Objets manqués `FN @0.25` sur le test (`5 024` GT)** | `812` (C1) → **`474`** (C4) → **`466`** (C5) | `743` (C1) → `542` (C4) | **`−68` objets manqués à C4 (`−12.5%`)**, **`−346` FN** sur C1→C5 (`−42.6%`) |
+| **Queue d'images difficiles (`Loss p90` test)** | `6.154` (C1) → **`5.550`** (C4) → **`5.453`** (C5) | `6.198` (C1) → `5.655` (C4) | Réduction constante des cas extrêmes (`3/3` cycles gagnés) |
+| **Convergence `val/ema_mAP_50_95` (pic EMA)** | `69.1%` → `70.7%` → `72.4%` → `72.6%` → **`73.4%`** (C5) | `68.1%` → `69.3%` → `73.1%` → `73.4%` (C4) | Courbe lisse, early stopping propre (`patience=35`) sans effondrement |
 
 > [!TIP]
-> **Un gain authentique par boîte annotée (zéro biais de densité artificielle) :** à **chacun des 8 cycles d'acquisition**, le jeu `train` Active Learning contient **moins de boîtes** que le jeu Random (`4 155` vs `4 301` au Cycle 9, soit `−146` boîtes / `−3.4%`). Pour dépasser le score final de Random au Cycle 9 (`73.32%`), Active Learning au Cycle 7 (`73.60%`) économise **`400` images** et **`1 129` boîtes à annoter (−26.2 %)** !
-
-> [!NOTE]
-> **Transparence sur le démarrage (C1) et la zone asymptotique (C8 → C9) :**
-> - Au **Cycle 1** (avant toute sélection, sur le même split initial `seed=42`), le run AL démarre légèrement en dessous du run Random (`60.64%` vs `62.31%`, variance stochastique GPU de l'entraînement initial). Dès la **toute première acquisition (C2)**, AL efface cet écart et prend la tête (`+8.17 pts` contre `+5.33 pts`), portant son gain cumulé `C1 → C9` à **`+12.95 pts`** (et **`+13.74 pts`** au pic C8) contre `+11.00 pts` pour Random.
-> - Après le pic du **Cycle 8 (`74.38%` mAP50-95 / `90.83%` mAP50 / `82.23%` mAP75)**, le léger tassement au **Cycle 9 (`73.59%`, toujours devant Random `73.32%`)** reflète l'entrée dans le régime asymptotique de `RF-DETR Nano` (384 px) sur PASCAL VOC 2007 : à ~20 % du dataset déjà labellisé (incluant la majorité des cas informatifs) et un ratio `train/val = 9:1` (`1 800 / 200`), la variance d'early stopping sur la validation fixe devient comparable au gain marginal de `+200` images.
+> **Gain authentique par boîte annotée (zéro biais vers les images surpeuplées) :** à **chaque cycle d'acquisition (`C2`, `C3`, `C4`)**, le jeu d'entraînement sélectionné par Active Learning contient **moins de boîtes** que le tirage aléatoire (`726` vs `779` à C2, `922` vs `1 003` à C3, `1 161` vs `1 261` à C4), tout en obtenant un meilleur `mAP50-95`, un meilleur `mAP50`, un meilleur `F1` et jusqu'à **`68` faux négatifs en moins** sur le jeu de test gelé.
 
 ---
 
 ### Analyse par classe (20 classes PASCAL VOC 2007)
 
-En moyenne sur les **8 cycles d'acquisition (`C2 → C9`)**, l'Active Learning surpasse Random sur **85 % des classes en `mAP50-95` (`17 / 20`)** et **75 % des classes en `mAP75` (`15 / 20`)** — culminant jusqu'à **`18 / 20` classes gagnées** en `mAP50-95` au Cycle 6 et **`18 / 20` en `mAP75`** au Cycle 8 :
-
 <p align="center">
-  <img src="assets/benchmark_per_class_delta.png" alt="Comparaison moyenne par classe sur les 8 cycles d'acquisition — Active Learning vs Random" width="100%" />
+  <img src="assets/benchmark_per_class_delta.png" alt="Analyse par classe PASCAL VOC 2007 — Active Learning vs Random (C2-C4 et C4)" width="100%" />
   <br/>
-  <em>Écarts moyens Δ AP50-95 (gauche) et Δ AP75 (droite) entre Active Learning et Random sur les 8 cycles d'acquisition (C2 → C9) pour les 20 classes PASCAL VOC 2007.</em>
+  <em>Écart moyen par classe sur les 3 cycles d'acquisition appariés C2→C4 (gauche, 11/20 classes gagnées) et au Cycle 4 (droite, 10/20 classes gagnées) sur le frozen test de 2 000 images.</em>
 </p>
 
+Sur la moyenne des cycles d'acquisition appariés (`C2 → C4`), Active Learning devance Random sur **`11 / 20` classes** en `mAP50-95` et **`11 / 20` classes** en `mAP75`, avec des gains marqués sur des classes structurellement complexes ou difficiles : **`train` (`+4.57 pts`)**, **`bicycle` (`+3.24 pts`, `+5.63 pts` à C4)**, **`tvmonitor` (`+2.72 pts`)**, **`cow` (`+2.53 pts`, `65.62%` à AL C5)**, **`chair` (`+1.91 pts`)** ainsi que la classe la plus difficile du dataset **`pottedplant` (`+1.07 pt` moy., `+3.34 pts` à C4, `46.87%` à AL C5)**.
+
 <details>
-<summary><b>📋 Voir le tableau complet des 20 classes (Moyenne C2→C9, Pic C8 et Final C9)</b></summary>
+<summary><b>📋 Voir le tableau détaillé des 20 classes PASCAL VOC 2007 (moyenne C2→C4, Cycle 4 & Cycle 5 AL)</b></summary>
 
 <br/>
 
-| Classe VOC | Instances (test) | Moy. `C2→C9` AL | Moy. `C2→C9` RND | `Δ AP50-95` *(C2→C9)* | `Δ AP75` *(C2→C9)* | Pic **C8** (AL vs RND) | Final **C9** (AL vs RND) |
+| Classe | Instances (`test`) | `AP50-95` moy. C2→C4 (AL vs RND) | `Δ AP50-95` (C2→C4) | `Δ AP75` (C2→C4) | `AP50-95` C4 (AL vs RND) | `Δ AP50-95` (C4) | `AP50-95` C5 (AL) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`sheep`** | 63 | **`68.26%`** | `64.54%` | **`+3.71 pts`** | **`+6.02 pts`** | **`76.42%`** vs `73.96%` | `71.37%` vs `73.32%` |
-| **`bird`** | 206 | **`68.00%`** | `64.78%` | **`+3.22 pts`** | **`+3.53 pts`** | **`70.59%`** vs `65.01%` | **`69.99%`** vs `67.07%` |
-| **`dog`** | 193 | **`83.97%`** | `81.91%` | **`+2.06 pts`** | **`+1.82 pts`** | **`84.55%`** vs `84.03%` | `84.58%` vs `84.58%` |
-| **`bottle`** | 155 | **`66.14%`** | `64.20%` | **`+1.94 pts`** | **`+1.16 pts`** | **`67.23%`** vs `64.95%` | **`68.05%`** vs `66.49%` |
-| **`pottedplant`** *(pire classe)* | 251 | **`49.93%`** | `48.12%` | **`+1.81 pts`** | **`+1.73 pts`** | **`51.30%`** vs `49.43%` | `50.74%` vs `52.72%` |
-| **`cow`** | 122 | **`67.82%`** | `66.01%` | **`+1.81 pts`** | **`+1.72 pts`** | **`71.97%`** vs `67.26%` | `69.57%` vs `69.92%` |
-| **`boat`** | 110 | **`63.92%`** | `62.15%` | **`+1.77 pts`** | **`+1.80 pts`** | **`64.90%`** vs `61.90%` | **`66.23%`** vs `63.56%` |
-| **`tvmonitor`** | 119 | **`76.13%`** | `74.48%` | **`+1.65 pts`** | **`+3.10 pts`** | **`77.08%`** vs `74.67%` | `77.82%` vs `78.48%` |
-| **`aeroplane`** | 115 | **`76.61%`** | `75.01%` | **`+1.61 pts`** | **`+2.27 pts`** | **`79.56%`** vs `75.19%` | **`77.94%`** vs `73.98%` |
-| **`train`** | 110 | **`79.77%`** | `78.68%` | **`+1.09 pts`** | **`+1.77 pts`** | `79.25%` vs `79.89%` | **`80.93%`** vs `80.87%` |
-| **`cat`** *(meilleure classe)* | 139 | **`85.53%`** | `84.52%` | **`+1.00 pts`** | **`+0.70 pts`** | **`86.31%`** vs `85.33%` | **`86.25%`** vs `85.24%` |
-| **`horse`** | 142 | **`80.61%`** | `79.81%` | **`+0.80 pts`** | **`+0.21 pts`** | **`84.08%`** vs `81.51%` | `80.29%` vs `81.07%` |
-| **`bicycle`** | 144 | **`74.12%`** | `73.72%` | **`+0.39 pts`** | **`+1.18 pts`** | `74.13%` vs `75.82%` | **`76.05%`** vs `74.05%` |
-| **`person`** | 1 980 | **`70.85%`** | `70.52%` | **`+0.33 pts`** | **`+0.54 pts`** | **`71.34%`** vs `70.90%` | `71.69%` vs `71.75%` |
-| **`car`** | 480 | **`80.58%`** | `80.27%` | **`+0.32 pts`** | `−0.11 pts` | `81.36%` vs `81.58%` | **`81.71%`** vs `81.11%` |
-| **`chair`** | 304 | **`63.58%`** | `63.28%` | **`+0.30 pts`** | **`+0.82 pts`** | **`65.51%`** vs `64.02%` | `65.38%` vs `66.13%` |
-| **`sofa`** | 100 | **`71.78%`** | `71.69%` | **`+0.09 pts`** | `−0.17 pts` | **`74.67%`** vs `73.73%` | **`72.99%`** vs `72.68%` |
-| `diningtable` | 75 | `65.49%` | **`65.67%`** | `−0.18 pts` | `−1.36 pts` | `68.46%` vs `68.72%` | `63.74%` vs `65.14%` |
-| `bus` | 90 | `80.34%` | **`80.95%`** | `−0.61 pts` | `−0.36 pts` | **`83.48%`** vs `82.41%` | `82.16%` vs `82.62%` |
-| `motorbike` | 126 | `72.98%` | **`73.84%`** | `−0.86 pts` | `−1.39 pts` | `75.51%` vs `75.99%` | `74.27%` vs `75.54%` |
-| **Moyenne (20 classes)** | **5 024** | **`72.32%`** | `71.21%` | **`+1.11 pts`** | **`+1.25 pts`** | **`74.38%`** vs `72.82%` | **`73.59%`** vs `73.32%` |
+| **`train`** | 110 | **`76.47%`** vs `71.90%` | **`+4.57`** | **`+6.46`** | **`75.09%`** vs `72.77%` | **`+2.33`** | **`76.80%`** |
+| **`bicycle`** | 144 | **`68.72%`** vs `65.48%` | **`+3.24`** | **`+4.20`** | **`71.39%`** vs `65.76%` | **`+5.63`** | **`70.21%`** |
+| **`tvmonitor`** | 119 | **`72.90%`** vs `70.19%` | **`+2.72`** | **`+1.50`** | `72.71%` vs `72.84%` | `−0.13` | **`75.37%`** |
+| **`cow`** | 122 | **`55.11%`** vs `52.58%` | **`+2.53`** | **`+3.68`** | `57.44%` vs `59.03%` | `−1.59` | **`65.62%`** |
+| **`chair`** | 304 | **`60.40%`** vs `58.49%` | **`+1.91`** | **`+3.27`** | **`64.39%`** vs `61.82%` | **`+2.58`** | **`60.85%`** |
+| **`aeroplane`** | 115 | **`71.17%`** vs `69.80%` | **`+1.37`** | **`+2.25`** | **`73.05%`** vs `73.03%` | **`+0.01`** | **`75.24%`** |
+| **`pottedplant`** *(pire)* | 251 | **`44.07%`** vs `43.00%` | **`+1.07`** | **`+2.01`** | **`46.26%`** vs `42.92%` | **`+3.34`** | **`46.87%`** |
+| **`cat`** *(meilleure)* | 139 | **`81.13%`** vs `80.32%` | **`+0.80`** | `−0.34` | **`83.57%`** vs `79.68%` | **`+3.89`** | **`83.25%`** |
+| **`sofa`** | 100 | **`65.17%`** vs `64.41%` | **`+0.76`** | **`+3.16`** | `64.75%` vs `66.17%` | `−1.42` | **`64.11%`** |
+| **`dog`** | 193 | **`78.19%`** vs `77.44%` | **`+0.75`** | **`+2.33`** | **`81.64%`** vs `79.28%` | **`+2.36`** | **`78.61%`** |
+| **`bottle`** | 155 | **`61.87%`** vs `61.75%` | **`+0.12`** | `−0.32` | `61.67%` vs `62.22%` | `−0.55` | `59.92%` |
+| `diningtable` | 75 | `60.38%` vs `60.63%` | `−0.25` | **`+0.93`** | `61.17%` vs `67.50%` | `−6.33` | `57.78%` |
+| `motorbike` | 126 | `68.80%` vs `69.06%` | `−0.26` | `−3.61` | `70.78%` vs `70.85%` | `−0.07` | `71.08%` |
+| `car` | 480 | `77.48%` vs `78.11%` | `−0.64` | `−0.77` | `78.68%` vs `79.32%` | `−0.64` | `79.47%` |
+| `person` | 1 980 | `66.87%` vs `67.51%` | `−0.64` | **`+0.17`** | **`67.79%`** vs `67.47%` | **`+0.31`** | `68.00%` |
+| `bird` | 206 | `61.67%` vs `62.36%` | `−0.68` | `−1.67` | **`63.81%`** vs `62.16%` | **`+1.65`** | `64.16%` |
+| `boat` | 110 | `55.38%` vs `58.11%` | `−2.73` | `−3.39` | `60.46%` vs `61.91%` | `−1.44` | `60.22%` |
+| `horse` | 142 | `72.52%` vs `75.52%` | `−3.00` | `−4.07` | `74.17%` vs `78.95%` | `−4.78` | `75.85%` |
+| `bus` | 90 | `76.67%` vs `79.92%` | `−3.25` | `−3.08` | `74.79%` vs `83.12%` | `−8.33` | **`81.37%`** |
+| `sheep` | 63 | `53.79%` vs `57.94%` | `−4.15` | `−6.97` | **`60.65%`** vs `56.20%` | **`+4.45`** | **`61.85%`** |
 
 </details>
 
 ---
 
-### Robustesse du Prédicteur de Loss Shift-Proof (`ENS_C_LSE`)
-
-Un défi critique de l'Active Learning sur de longs horizons est l'**effondrement sous dérive de distribution (*AL covariate shift*)** : après 8 rounds d'extraction des images les plus difficiles (`1 600` images déplacées du pool vers `train`), un prédicteur classique sur-apprend la distribution biaisée de `train`. L'ensemble **`ENS_C_LSE`** (10-Fold CV, `ChampRank`, fusion `LogSumExp`) reste remarquablement stable sur tous les 9 cycles (`pool : 7 563 → 5 963`) :
+### Robustesse du prédicteur `TabPFN v3.5` au fil des cycles (`C1 → C5`)
 
 <p align="center">
-  <img src="assets/benchmark_predictor_diagnostics.png" alt="Robustesse du Prédicteur de Loss Shift-Proof sur 9 cycles" width="100%" />
+  <img src="assets/benchmark_predictor_diagnostics.png" alt="Diagnostics du Prédicteur de Loss TabPFN v3.5 + Hybrid sur les cycles C1 à C5" width="100%" />
   <br/>
-  <em>Évolution des métriques de ranking sur le pool (gauche), et de la capture Oracle Top-20% / précision Top-10% / enrichissement réel des lots de 200 images sélectionnées (droite) sur les 9 cycles.</em>
+  <em>Évolution de la qualité de ranking (Spearman ρ, NDCG@20%, Pearson r, Kendall τ) et de la capture Oracle sur le pool non labellisé (7 563 → 7 163 images) au fil des 5 cycles Active Learning.</em>
 </p>
 
-| Cycle (Pool évalué) | Spearman $\rho$ `total` | Spearman $\rho$ `cls` | Spearman $\rho$ `giou` | OOF Val i.i.d. $\rho$ | `NDCG@20%` (pool) | Lift Top-10% | Capture Oracle Top-20% | Top-50 ∈ vrai Top-10% | Loss réelle du lot `200` vs Pool |
+À chaque cycle, **un seul fit GPU de `TabPFN v3.5`** sur 100 % des images labellisées (`train + val`, **zéro K-Fold**) prédit la loss exacte et l'incertitude calibrée sur l'intégralité du pool non labellisé (`> 7 100` images) en **moins d'une minute (`~49 s` à C5)** :
+
+| Cycle (Pool) | `train+val` | Spearman `ρ` | Kendall `τ` | Pearson `r` | `NDCG@20%` | Lift Top-10% | Capture Oracle Top-20% | Top-100 ∈ vrai Top-10% | Loss réelle batch 100 vs pool |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **C1** (`7 563`) | `0.607` | `0.673` | `0.631` | `0.578` | `0.707` | `1.52×` | `75.9%` | `34%` | **`5.54`** vs `3.64` (**`1.52×`**) |
-| **C2** (`7 363`) | **`0.620`** | `0.697` | `0.633` | `0.618` | `0.708` | `1.57×` | `76.5%` | `56%` | **`5.25`** vs `3.25` (**`1.61×`**) |
-| **C3** (`7 163`) | `0.610` | `0.704` | `0.659` | `0.647` | `0.717` | **`1.63×`** | `76.7%` | **`80%`** | **`5.23`** vs `3.12` (**`1.68×`**) |
-| **C4** (`6 963`) | `0.618` | `0.720` | `0.652` | `0.638` | `0.722` | `1.58×` | `77.5%` | `70%` | **`4.70`** vs `2.99` (**`1.57×`**) |
-| **C5** (`6 763`) | `0.572` | `0.693` | `0.632` | **`0.696`** | `0.718` | `1.55×` | `76.1%` | `54%` | **`4.70`** vs `2.90` (**`1.62×`**) |
-| **C6** (`6 563`) | `0.579` | `0.710` | `0.611` | `0.653` | **`0.750`** | `1.50×` | **`79.5%`** | `60%` | **`4.29`** vs `2.88` (**`1.49×`**) |
-| **C7** (`6 363`) | `0.585` | `0.680` | **`0.682`** | `0.621` | `0.693` | `1.57×` | `75.6%` | `56%` | **`4.46`** vs `2.80` (**`1.59×`**) |
-| **C8** (`6 163`) | `0.560` | **`0.730`** | `0.626` | `0.686` | `0.723` | `1.48×` | `77.8%` | `58%` | **`3.98`** vs `2.72` (**`1.46×`**) |
-| **C9** (`5 963`) | `0.560` | `0.691` | `0.631` | `0.655` | `0.735` | `1.46×` | `78.9%` | `50%` | *(dernier cycle — arrêt propre)* |
+| **C1** (`7 563`) | `400` | `0.644` | `0.470` | `0.470` | `0.684` | `1.53×` | `73.5%` | `46%` | **`5.91`** vs `3.70` (**`1.60×`**) |
+| **C2** (`7 463`) | `500` | `0.671` | `0.493` | `0.538` | `0.742` | `1.44×` | `79.1%` | `41%` | **`5.68`** vs `3.65` (**`1.56×`**) |
+| **C3** (`7 363`) | `600` | `0.682` | `0.502` | `0.533` | `0.731` | `1.46×` | `78.7%` | `33%` | **`5.22`** vs `3.52` (**`1.48×`**) |
+| **C4** (`7 263`) | `700` | **`0.705`** | **`0.529`** | `0.572` | **`0.766`** | `1.51×` | `81.1%` | `60%` | **`5.60`** vs `3.45` (**`1.62×`**) |
+| **C5** (`7 163`) | `800` | `0.696` | `0.517` | **`0.577`** | `0.764` | `1.50×` | **`81.5%`** | **`69%`** | **`5.28`** vs `3.33` (**`1.58×`**) |
 
 > [!TIP]
-> Même au **Cycle 9** après avoir déjà extrait **1 600 images difficiles** du pool, `ENS_C_LSE` capture encore **`78.9 %`** de l'Oracle sur le Top-20 % (`79.5 %` au Cycle 6), maintient un **`NDCG@20%` à `0.735`** (`0.849` sur `val` i.i.d. au C8) et sélectionne systématiquement des lots dont la **loss réelle moyenne est `1.46×` à `1.68×` supérieure** à celle d'un tirage aléatoire !
+> **Signal de difficulté réel confirmé sur le jeu de test gelé (`C5`) :** sur les `2 000` images du frozen test jamais vues par le détecteur ni par TabPFN, le prédicteur atteint **`ρ = 0.686`**, **`NDCG@20% = 0.736`** et **`80.4%`** de capture Oracle Top-20%. Sur les `100` images prédites comme les plus difficiles, le F1 réel de détection du modèle chute à **`47.0%`** (contre `80.6%` sur l'ensemble du test), confirmant que TabPFN v3.5 cible exactement les zones de défaillance du détecteur.
 
 ---
 
-## 🧠 Architecture & Méthodologie Shift-Proof
+## 🔮 Comparaison des prédicteurs de loss : `TabPFN v3.5` vs `Shift-Proof DL`
+
+Avant de remplacer l'ancien prédicteur Deep Learning (`scripts/RF_DETR/active_learning/train_loss_predictor.py`, ensemble 10-Fold `ENS_C_LSE`) dans la boucle d'Active Learning, nous avons réalisé un **benchmark face-à-face strictement identique** (`scripts/RF_DETR/compare_loss_predictors.sh`) sur les mêmes features extraites (`2 000` images `train+val` → prédiction sur **`N = 5 963`** images de pool non vues, mêmes `263` features `Ultra-V2 + class_max_conf`) :
+
+<p align="center">
+  <img src="assets/comparison_dl_vs_tabpfn_test.png" alt="Comparaison Test/Pool (N=5963) — Moving Average glissante et courbe de capture de loss : TabPFN v3.5 Full-Fit vs Shift-Proof DL" width="100%" />
+  <br/>
+  <em>Gauche : moyenne glissante (w=150) de la loss RF-DETR réelle triée par score prédit (TabPFN v3.5 rouge colle nettement mieux à l'Oracle vert que le DL bleu). Droite : courbe de capture cumulée de la loss réelle.</em>
+</p>
+
+<p align="center">
+  <img src="assets/comparison_dl_vs_tabpfn_metrics.png" alt="Synthèse comparative des métriques Active Learning et accord de classement DL vs TabPFN v3.5" width="100%" />
+  <br/>
+  <em>Gauche : supériorité systématique de TabPFN v3.5 (1× Full-Fit) sur les 8 métriques clés. Droite : accord de rang entre DL et TabPFN (Spearman = 0.775, 48/100 Top-100 en commun, Jaccard = 31.6%).</em>
+</p>
+
+| Métrique sur le pool non vu (`N = 5 963` images) | 🔵 Shift-Proof DL (`ENS_C_LSE`, 10-Fold) | 🔴 **TabPFN v3.5** (`1× Full-Fit train+val`) | Δ (`TabPFN − DL`) |
+| :--- | :---: | :---: | :---: |
+| **Spearman `ρ`** *(corrélation de rang globale)* | `0.5596` | **`0.7389`** | **`+0.1794`** |
+| **Kendall `τ`** *(concordance par paires)* | `0.3925` | **`0.5590`** | **`+0.1665`** |
+| **Pearson `r`** *(linéarité)* | `0.4786` | **`0.6042`** | **`+0.1257`** |
+| **NDCG@20%** *(qualité du classement de tête)* | `0.7346` | **`0.7738`** | **`+0.0392`** |
+| **RMSE / MAE** *(calibration de la loss prédite)* | `3.000` / `2.743` | **`1.108` / `0.637`** | **`−1.892` / `−2.107`** |
+| **Capture Oracle Top-5% / Top-10% / Top-20%** | `64.5%` / `71.6%` / `78.9%` | **`68.2%`** / **`75.4%`** / **`82.5%`** | **`+3.7` / `+3.8` / `+3.6 pts`** |
+| **Lift Top-10% vs Random** | `1.46×` | **`1.54×`** | **`+0.08×`** |
+| **Top-100 Mean True Loss** *(Oracle = `8.511`)* | `4.771` (`56.1%` Oracle) | **`5.032`** (**`59.1%`** Oracle) | **`+0.261` (`+3.1 pts`)** |
+| **Top-100 dans le vrai Top-10% / vrai Top-5%** | `49%` / `39%` | **`68%`** / **`44%`** | **`+19 pts` / `+5 pts`** |
+| **Calibration empirique `q10–q90` (cible 80%)** | *N/A (std inter-folds)* | **`77.5%`** sur `5 963` images | Incertitude UCB native |
+| **Protocole d'entraînement** | 10-Fold × 500 époques (multi-têtes) | **1 seul fit GPU (`~79 s` sur RTX 5060)** | **Zéro K-Fold, zéro tuning** |
+
+---
+
+## 🧠 Architecture & Méthodologie
+
+L'idée centrale consiste à **prédire la loss exacte (`SetCriterion` : `box_l1 + cls_ce + giou`)** que le détecteur **RF-DETR** commettrait sur chaque image non annotée du pool, à partir de signaux internes multi-couches **sans aucune vérité terrain** :
 
 ```mermaid
 flowchart LR
-    A["1. PASCAL VOC 2007<br/>download_voc2007.py<br/>(9 963 images, 20 classes)"] --> B["2. Split 4-Way Anti-Biais<br/>split_dataset.py --n-test 2000<br/>train(200) · val fixe(200)<br/>pool(7563) · test gelé(2000)"]
-    B --> C["3. Détecteur RF-DETR Nano<br/>train_rf_detr.py<br/>(DINOv2 + EMA + EarlyStop)"]
-    C --> D1["4a. Éval impartiale<br/>Frozen Test (2 000 imgs)<br/>performances_bench_*.csv"]
-    C --> D2["4b. Extraction 171 Features<br/>extract_features_and_loss.py<br/>(train+val + pool avec TTA)"]
-    D2 --> E["5. Prédicteur Shift-Proof<br/>train_loss_predictor.py<br/>(ENS_C_LSE · 10-Fold · ChampRank)"]
-    E --> F["6. Dispatch Hybride<br/>dispatch_selected_test.py<br/>(UCB + Densité + k-Center)"]
-    F -- "+200 images / cycle<br/>(pool → train, val fixe)" --> C
+    A["🗂️ Split 4-Way Anti-Biais<br/>(train / val fixe / pool / test gelé)"] --> B["🏋️ RF-DETR Nano<br/>Cosine + Warmup + WD<br/>DropPath + EMA + Light Aug"]
+    B --> C["🔬 Extraction Native<br/>171 features TTA (train+val & pool)<br/>+ 135 features (--no-tta frozen test)<br/>+ Embeddings P3/P4/P5/HS + SetCriterion"]
+    C --> D["🔮 TabPFN v3.5 Local<br/>1× Full-Fit sur 100% train+val<br/>263 features Ultra-V2 (zéro K-Fold)<br/>Prédiction mean + q10..q90"]
+    D --> E["🎯 Dispatch Hybrid<br/>UCB (pred + 0.5·std_q) + Densité (α=0.50)<br/>Top-4× → k-Center (embeddings HS+P5)<br/>+100 imgs pool → train"]
+    E -->|"Boucle fermée (cycle suivant)"| B
+    B -.->|"Évaluation impartiale"| F["📊 Frozen Test (2 000 imgs)<br/>CSV + per-class + 4 plots"]
 ```
 
-### Les 3 piliers techniques qui expliquent ce gain
+### Les 4 piliers du pipeline actuel
 
-1. **171 features natives RF-DETR + ingénierie *Ultra-V2* sans fuite (fold-interne)** ([`extract_features_and_loss.py`](scripts/RF_DETR/active_learning/extract_features_and_loss.py) & [`shift_proof_models.py`](scripts/RF_DETR/active_learning/shift_proof_models.py))
-   - **Physique exacte de `SetCriterion` sur 3 étages (`enc` / `aux` / `final`)** : énergie focale IA-BCE, surprisal multi-étages normalisé par l'effectif doux estimé $\hat{N}_{\text{obj}}$, et drifts L1 `(cx, cy, w, h)` & GIoU inter-étages.
-   - **Consistance TTA duale (Flip + Scale) par appariement Hongrois** (`linear_sum_assignment`) sur `final` et `enc_outputs`, couplée aux trajectoires UQ-DETR / Cal-DETR, à la cross-attention déformable (`MSDeformAttn`) et à la **saillance DINOv2 hors boîtes** (détection des faux négatifs).
-   - **Features *Ultra-V2* (G1–G7) strictement ajustées par fold** : nouveauté k-NN douce LOO et distance de **Mahalanobis OOD avec shrinkage** sur les embeddings centrés-objet du décodeur (`emb_hs`, 256-d) et du neck (`P5`, 512-d), paires de confusion sémantique VOC, et interactions multiplicatives *Physique × OOD Latent* (`Mono42`).
-
-2. **Ensemble Shift-Proof `ENS_C_LSE` & Objectif `ChampRank`** ([`train_loss_predictor.py`](scripts/RF_DETR/active_learning/train_loss_predictor.py))
-   - Fusionne **5 familles complémentaires** par **`LogSumExp(β=1.5)`** (préservant la queue haute des images difficiles) :
-     1. `PhysicsPrior` (prior physique 0-paramètre à 6 piliers, 100 % immunisé au sur-apprentissage),
-     2. `MonotonicRiskNet` (poids contraints $w_j = \text{softplus}(\theta_j) \ge 0$ sur `Mono42` → immunisé aux inversions de signe sous shift AL),
-     3. `ResidualPriorNet` (MLP résiduel compact ancré autour de `PhysicsPrior`),
-     4. `LapKRR_Win` (Laplacian Kernel Ridge winsorisé à $q_{95}$ sur `val` non vu),
-     5. `LinearRankerNet` (classeur linéaire régularisé sur l'ensemble `Ultra-V2`).
-   - Entraîné avec **`SplitAwareChampRankLoss`** (`0.60 × LambdaNDCG(y^1.5) + 0.40 × ListMLE_Top35`, pondération `val_w=0.85`), et sélection de checkpoint par moyenne glissante **`MA5(-LambdaLoss@val)`**.
-
-3. **Stratégie de sélection `hybrid` corrigée de 3 biais** ([`dispatch_selected_test.py`](scripts/RF_DETR/active_learning/dispatch_selected_test.py))
-   - **Exploration épistémique UCB** : $\text{score} = \hat{y} + \kappa \cdot \sigma_{\text{folds}}$ ($\kappa=0.5$).
-   - **Correction du biais « 1-objet »** : pondération de densité d'objets ($\alpha=0.50$ sur $z(\log(1 + \hat{N}_{\text{obj}}))$) empêchant la sélection systématique d'images mono-objet triviales.
-   - **Diversité latente k-Center** : pré-filtrage Top-4× (`800` candidates) suivi d'un k-Center glouton dans l'espace des embeddings pour sélectionner **`200` images à la fois très informatives et non redondantes**.
-
-### Comparaison des deux pipelines du dépôt
-
-| Caractéristique | 🟣 Pipeline **RF-DETR** *(recommandé — benchmarké sur 9 cycles)* | 🔵 Pipeline **YOLOv12n** *(pipeline alternatif)* |
-| :--- | :--- | :--- |
-| **Documentation** | [`scripts/RF_DETR/README.md`](scripts/RF_DETR/README.md) | [`scripts/yolov12/README.md`](scripts/yolov12/README.md) |
-| **Architecture détecteur** | Backbone **DINOv2** + `MultiScaleProjector` + décodeur déformable, **NMS-free** (`nano`→`large`) | Backbone CNN + Attention (`yolo12n`), tête découplée anchor-free + DFL + NMS (`640px`) |
-| **Loss exacte par image** | `SetCriterion` (Hongrois 1-to-1) : `box_l1` + `cls` (IA-BCE) + `giou` sur `enc`+`aux`+`final` | `v8DetectionLoss` (Task-Aligned Assigner) : `box` (CIoU) + `cls` (BCE) + `dfl` |
-| **Features & Prédicteur** | **171 features natives + Ultra-V2 (`Mono42`)** + Ensemble Shift-Proof **`ENS_C_LSE`** | **110 features natives YOLO** + `LossPredictorNet` multi-branches |
-| **Protocole** | **4-Split Frozen-Test** (`train` / `val` fixe / `pool` / `test` gelé) + `hybrid` UCB/Densité | 3-Split (`train` / `val` / `test`) |
-| **Logs CSV** | [`performances_bench_al.csv`](performances_bench_al.csv) & [`performances_bench_random.csv`](performances_bench_random.csv) | [`scripts/yolov12/performances.csv`](scripts/yolov12/performances.csv) |
+1. **Extraction native RF-DETR + Feature Engineering `Ultra-V2` (`263` features)** (`extract_features_and_loss.py` & `shift_proof_models.py`)
+   - Capture multi-couches du décodeur DETR (**171 features natives** avec TTA 4 vues : original, flip horizontal, scales `0.85×` et `1.15×` ; **135 features** en évaluation rapide `--no-tta`) : entropie BCE pondérée par confiance, *expected IoU-aware BCE*, énergie libre, instabilité inter-couches du décodeur (`L0→L1`), cohérence géométrique TTA (`GIoU`, `L1`, `IoU`), nouveauté `k-NN` dans l'espace latent `HS` et proxy de gradient `BADGE`.
+   - Enrichissement **Ultra-V2 (`G1–G7`) + `class_max_conf` (20 classes)** → matrice de **`263` features tabulaires** combinant rangs intra-distribution, ratios multi-échelles et profils de confiance par classe.
+2. **Prédicteur de loss `TabPFN v3.5` (Full-Fit unique local GPU, zéro K-Fold)** (`train_loss_predictor_tabpfn.py`)
+   - Utilise la bibliothèque locale `tabpfn` (`TabPFNRegressor` v3.5 sur GPU) fittée **une seule fois sur 100 % de `train+val`** (aucun découpage K-Fold, zéro perte de données de contexte).
+   - Produit simultanément l'espérance de loss (`mean`) et l'écart-type prédictif calibré issu des quantiles natifs `q10` et `q90` (`σ ≈ (q90 − q10) / 2.563`), alimentant directement l'exploration épistémique UCB.
+   - L'ancien prédicteur Deep Learning Shift-Proof (`train_loss_predictor.py`, `ENS_C_LSE`) reste disponible en option (`--lp-arch shift_proof_ens`) et pour le benchmarking comparatif.
+3. **Acquisition `Hybrid` anti-redondance & équilibrée** (`dispatch_selected_test.py`)
+   - **Score combiné :** `score = z(pred_loss + 0.5 · std_q) + 0.50 · z(log1p(rf_soft_obj_count))` pour concilier difficulté prédite, incertitude épistémique et équilibre de densité d'objets.
+   - **Diversité spatiale & sémantique :** pré-filtrage `Top-4×` (`400` candidates pour `+100` sélectionnées) puis algorithme glouton **k-Center (Core-Set)** dans l'espace des embeddings concaténés `HS + P5`.
+4. **Recette de convergence RF-DETR Nano & Protocole 4-Split Anti-Biais** (`train_rf_detr.py` & `split_dataset.py`)
+   - Entraînement stabilisé par `CosineAnnealing` + warmup linéaire (`3.0` époques), différentiation LR encodeur/décodeur (`lr=3.2e-4`, `lr_encoder=4.0e-4`, `vit_layer_decay=0.80`, `component_decay=0.70`), régularisation (`wd=5e-4`, `drop_path=0.05`, `clip_max_norm=0.1`, `aug_preset=light`) et `EMA` (`decay=0.994`, `tau=100`, `patience=35`).
+   - Validation fixe (`val_ratio=0.0`) et jeu de test gelé (`2 000` images) pour garantir des mesures comparables d'un cycle à l'autre.
 
 ---
 
@@ -238,45 +253,53 @@ flowchart LR
 
 ```text
 better_active_learning_method/
-├── README.md                                           # Documentation & benchmark 9 cycles (ce fichier)
-├── .gitignore                                          # Exclut datasets/, data/, runs/, poids et .venv/
-├── performances_bench_al.csv                           # Résultats 9 cycles — Active Learning (RF-DETR Nano)
-├── performances_bench_al_per_class.csv                 # Détail 20 classes / 9 cycles — Active Learning
-├── performances_bench_random.csv                       # Résultats 9 cycles — Random Baseline (RF-DETR Nano)
-├── performances_bench_random_per_class.csv             # Détail 20 classes / 9 cycles — Random Baseline
+├── README.md                                                     # Documentation & résultats actuels (ce fichier)
+├── .gitignore                                                    # Exclut datasets/, data*/, runs/, poids et .venv/
+├── performances_bench_al_tabpfn_4add.csv                         # Logs cycles AL (TabPFN v3.5 + Hybrid, C1→C5)
+├── performances_bench_al_tabpfn_4add_per_class.csv               # Détail 20 classes / cycles — Active Learning
+├── performances_bench_random_tabpfn_4add.csv                     # Logs cycles Random Baseline (C1→C4)
+├── performances_bench_random_tabpfn_4add_per_class.csv           # Détail 20 classes / cycles — Random Baseline
 │
-├── assets/                                             # Graphiques comparatifs du benchmark (haute résolution)
-│   ├── benchmark_al_vs_random_curves.png               # Dashboard 4 panneaux (mAP50-95, mAP50/75, Δ/cycle, FN & p90)
-│   ├── benchmark_per_class_delta.png                   # Comparaison moyenne par classe C2→C9 (Δ AP50-95 & Δ AP75)
-│   └── benchmark_predictor_diagnostics.png             # Robustesse du prédicteur Shift-Proof ENS_C_LSE (9 cycles)
+├── assets/                                                       # Graphiques actuels haute résolution
+│   ├── benchmark_al_vs_random_curves.png                         # Dashboard 4 panneaux AL vs Random (C1→C4)
+│   ├── benchmark_per_class_delta.png                             # Écarts par classe VOC 2007 (moy. C2→C4 & C4)
+│   ├── benchmark_predictor_diagnostics.png                       # Diagnostics TabPFN v3.5 au fil des cycles (C1→C5)
+│   ├── benchmark_training_convergence.png                        # Courbes de convergence RF-DETR (EMA mAP, loss, LR)
+│   ├── comparison_dl_vs_tabpfn_test.png                          # Moving average & capture Oracle : TabPFN v3.5 vs DL
+│   └── comparison_dl_vs_tabpfn_metrics.png                       # Synthèse 8 métriques & accord de rang DL ↔ TabPFN
 │
 ├── scripts/
-│   ├── RF_DETR/                                        # 🟣 Pipeline RF-DETR Shift-Proof (principal)
-│   │   ├── README.md                                   # Documentation détaillée RF-DETR
-│   │   ├── download_voc2007.py                         # Téléchargement & conversion VOC 2007 -> YOLO
-│   │   ├── split_dataset.py                            # Split 4-way reproductible (train / val / pool / test gelé)
-│   │   ├── run_benchmark_al_vs_random.sh               # Lanceur clé en main AL vs Random (fresh / resume + résumé)
-│   │   ├── run_active_learning_loop.sh                 # Boucle complète automatisée (AL ou Random)
+│   ├── RF_DETR/                                                  # 🟣 Pipeline RF-DETR + TabPFN v3.5 (principal)
+│   │   ├── README.md                                             # Documentation détaillée RF-DETR
+│   │   ├── download_voc2007.py                                   # Téléchargement & conversion VOC 2007 -> YOLO
+│   │   ├── split_dataset.py                                      # Split 4-way reproductible (train / val / pool / test gelé)
+│   │   ├── run_benchmark_al_vs_random.sh                         # Lanceur tout-en-un AL vs Random (fresh / resume + plots)
+│   │   ├── run_active_learning_loop.sh                           # Boucle complète automatisée (TabPFN v3.5, DL ou Random)
+│   │   ├── compare_loss_predictors.sh                            # Benchmark comparatif direct TabPFN v3.5 vs DL K-Fold
+│   │   ├── plot_benchmark_results.py                             # Générateur des 4 dashboards comparatifs du benchmark
+│   │   ├── run_smoke_tuning.py                                   # Smoke tests d'hyperparamètres RF-DETR
 │   │   ├── training/
-│   │   │   └── train_rf_detr.py                        # Entraînement RF-DETR (EMA, early stopping, best.pth)
+│   │   │   ├── train_rf_detr.py                                  # Entraînement RF-DETR (EMA, cosine, warmup, early stopping)
+│   │   │   └── tv_augmentations.py                               # Presets d'augmentation Torchvision (light / medium / strong)
 │   │   └── active_learning/
-│   │       ├── extract_features_and_loss.py            # 171 features natives RF-DETR + SetCriterion exact
-│   │       ├── shift_proof_models.py                   # Ultra-V2 (G1-G7), Mono42, ENS_C_LSE, ChampRank, LSE
-│   │       ├── train_loss_predictor.py                 # Entraînement K-Fold Shift-Proof + diagnostics & plots
-│   │       ├── dispatch_selected_test.py               # Sélection (hybrid UCB+densité+k-Center / topk / random)
-│   │       └── metrics_logger.py                       # Logger CSV unifié & métriques de rang / capture Oracle
+│   │       ├── extract_features_and_loss.py                      # 171 features natives RF-DETR (135 sans TTA) + SetCriterion
+│   │       ├── shift_proof_models.py                             # Ultra-V2 (G1-G7), Mono42, ENS_C_LSE (legacy DL)
+│   │       ├── train_loss_predictor_tabpfn.py                    # Prédicteur TabPFN v3.5 Full-Fit (local) + mode --compare-only
+│   │       ├── train_loss_predictor.py                           # Prédicteur legacy Shift-Proof DL K-Fold (ENS_C_LSE)
+│   │       ├── dispatch_selected_test.py                         # Sélection (hybrid UCB+densité+k-Center / topk / random)
+│   │       └── metrics_logger.py                                 # Logger CSV unifié & métriques de rang / capture Oracle
 │   │
-│   └── yolov12/                                        # 🔵 Pipeline YOLOv12n (alternatif)
-│       ├── README.md                                   # Documentation détaillée YOLOv12
+│   └── yolov12/                                                  # 🔵 Pipeline YOLOv12n (alternatif)
+│       ├── README.md
 │       ├── download_voc2007.py
 │       ├── split_dataset.py
 │       ├── run_active_learning_loop.sh
 │       ├── training/train_yolo12n.py
 │       └── active_learning/
 │
-├── datasets/                                           # (généré, ignoré par Git) VOC 2007 brut
-├── data_bench_al/ & data_bench_random/                 # (générés) splits actifs 4-way des benchmarks
-└── runs/                                               # (généré, ignoré par Git) checkpoints, logs & graphiques
+├── datasets/                                                     # (généré, ignoré par Git) VOC 2007 brut
+├── data_bench_*_tabpfn_4add/                                     # (générés) splits actifs 4-way AL & Random
+└── runs/                                                         # (généré, ignoré par Git) checkpoints, logs & graphiques
 ```
 
 ---
@@ -285,7 +308,7 @@ better_active_learning_method/
 
 ### Prérequis
 - **Linux** avec **Python 3.12+** (le téléchargement et le split n'utilisent que la bibliothèque standard).
-- **GPU NVIDIA** recommandé avec CUDA (ex. PyTorch `cu128` pour RTX 40xx/50xx — testé sur RTX 5060 8 Go).
+- **GPU NVIDIA** avec CUDA (testé sur **RTX 5060 8 Go** avec PyTorch `cu128`).
 
 ### Environnement virtuel (recommandé avec `uv`)
 
@@ -297,16 +320,16 @@ source .venv/bin/activate
 # 2. Installer PyTorch CUDA (adapter cu121 / cu124 / cu128 selon votre GPU)
 uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-# 3. Installer RF-DETR, Ultralytics (DetMetrics & YOLOv12) et les bibliothèques scientifiques
-uv pip install "rfdetr[train]" ultralytics numpy scipy matplotlib pyyaml
+# 3. Installer RF-DETR, TabPFN (local v3.5), Ultralytics (DetMetrics & YOLOv12) et les libs scientifiques
+uv pip install "rfdetr[train]" tabpfn ultralytics numpy scipy matplotlib pyyaml
 ```
 
 > [!NOTE]
-> Les scripts shell détectent automatiquement `.venv/bin/python` à la racine du dépôt.
+> Les scripts shell détectent automatiquement `.venv/bin/python` à la racine du dépôt. Au premier lancement, `tabpfn` télécharge automatiquement le checkpoint local `tabpfn-v3.5` dans `~/.cache/tabpfn/` (aucun appel `tabpfn-client` distant n'est utilisé par défaut).
 
 ---
 
-## 🚀 Reproduire le benchmark
+## 🚀 Reproduire les expériences
 
 ### 1. Télécharger PASCAL VOC 2007 (une seule fois)
 
@@ -314,22 +337,50 @@ uv pip install "rfdetr[train]" ultralytics numpy scipy matplotlib pyyaml
 python scripts/RF_DETR/download_voc2007.py
 ```
 
-### 2. Lancer un benchmark complet AL vs Random en une seule commande
+### 2. Lancer un benchmark complet AL (`TabPFN v3.5`) vs Random en une seule commande
 
-Le script [`scripts/RF_DETR/run_benchmark_al_vs_random.sh`](scripts/RF_DETR/run_benchmark_al_vs_random.sh) automatise la création des deux splits 4-way identiques (`seed=42`, *frozen test* `2 000`, `val` fixe `200`), l'enchaînement **Active Learning → Random**, les logs horodatés dans `runs/rf_detr/logs/` et le tableau comparatif final :
+Le script [`scripts/RF_DETR/run_benchmark_al_vs_random.sh`](scripts/RF_DETR/run_benchmark_al_vs_random.sh) crée deux splits 4-way strictement identiques (`seed=42`, `200 train / 200 val fixe / 2 000 test gelé / 7 563 pool`), exécute les cycles **Active Learning (`TabPFN v3.5` Full-Fit unique sur `train+val`)** puis **Random**, journalise tous les CSV et génère automatiquement les 4 graphiques comparatifs :
 
 ```bash
-# Reproduire les 9 cycles complets from scratch (400 -> 2 000 images labellisées)
-bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --cycles 9 --n-select 200 --tag 9c
+# Reproduire exactement le benchmark actuel : 4 cycles (+100 imgs/cycle, 400 -> 700 labellisées)
+bash scripts/RF_DETR/run_benchmark_al_vs_random.sh \
+    --mode fresh \
+    --cycles 4 \
+    --n-select 100 \
+    --tag tabpfn_4add
 
-# Ou lancer 6 cycles par défaut (400 -> 1 400 images labellisées)
-bash scripts/RF_DETR/run_benchmark_al_vs_random.sh
+# Prolonger ce benchmark de +3 cycles supplémentaires (C5 -> C7, 800 -> 1 000 labellisées)
+bash scripts/RF_DETR/run_benchmark_al_vs_random.sh \
+    --mode resume \
+    --cycles 3 \
+    --n-select 100 \
+    --tag tabpfn_4add
 
-# Prolonger un benchmark existant de +3 cycles (dispatch en attente + 3 cycles AL puis Random)
-bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --mode resume --cycles 3
+# Prévisualiser les commandes exactes sans exécuter
+bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --cycles 4 --n-select 100 --tag tabpfn_4add --dry-run
+```
 
-# Prévisualiser les commandes sans exécuter
-bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --cycles 9 --dry-run
+### 3. Comparer directement `TabPFN v3.5` (Full-Fit) vs `Shift-Proof DL` (K-Fold)
+
+Le script [`scripts/RF_DETR/compare_loss_predictors.sh`](scripts/RF_DETR/compare_loss_predictors.sh) lance d'abord `TabPFN v3.5` (1× Full-Fit `train+val`), puis le prédicteur DL `train_loss_predictor.py`, et génère les graphiques superposés de comparaison :
+
+```bash
+bash scripts/RF_DETR/compare_loss_predictors.sh \
+    --trainval-npz data_bench_al_tabpfn_4add/al_features_rf_detr_trainval.npz \
+    --test-npz data_bench_al_tabpfn_4add/al_features_rf_detr_pool.npz \
+    --out-root runs/rf_detr/compare_dl_vs_tabpfn
+```
+
+### 4. Régénérer les 4 tableaux de bord comparatifs
+
+```bash
+.venv/bin/python scripts/RF_DETR/plot_benchmark_results.py \
+    --al-csv performances_bench_al_tabpfn_4add.csv \
+    --random-csv performances_bench_random_tabpfn_4add.csv \
+    --al-train-dir runs/rf_detr/training/rf_detr_bench_al_tabpfn_4add \
+    --random-train-dir runs/rf_detr/training/rf_detr_bench_random_tabpfn_4add \
+    --predictor-label "TabPFN v3.5 + Hybrid" \
+    --out-dir runs/rf_detr/benchmark_plots_tabpfn_4add
 ```
 
 <details>
@@ -339,64 +390,69 @@ bash scripts/RF_DETR/run_benchmark_al_vs_random.sh --cycles 9 --dry-run
 
 | Option | Défaut | Description |
 | :--- | :---: | :--- |
-| `--mode` | `fresh` | `fresh` (crée 2 splits propres `seed=42`) ou `resume` (poursuit un benchmark existant) |
+| `--mode` | `fresh` | `fresh` (crée 2 splits identiques `seed=42`) ou `resume` (poursuit un benchmark existant) |
 | `--cycles` | `6` *(fresh)* / `3` *(resume)* | Nombre de cycles à exécuter pour AL et pour Random |
-| `--tag` | `<N>c` *(fresh)* / vide *(resume)* | Suffixe des dossiers & CSV (ex. `--tag 9c` → `performances_bench_*_9c.csv`) |
+| `--tag` | `<N>c` *(fresh)* / vide *(resume)* | Suffixe des dossiers & CSV (ex. `--tag tabpfn_4add`) |
 | `--only` | `both` | Exécuter `both`, uniquement `al` ou uniquement `random` |
-| `--model` | `nano` | Variante RF-DETR : `nano` (384px), `small` (512px), `base` (560px), `medium` (576px), `large` (704px) |
 | `--n-select` / `--val-ratio` | `200` / `0.0` | Images ajoutées par cycle (`val_ratio=0.0` conserve une validation i.i.d. fixe anti-biais) |
-| `--ucb-kappa` / `--density-alpha` | `0.5` / `0.50` | Exploration épistémique UCB (`pred + κ·std`) et pondération de densité d'objets |
-| `--lp-arch` / `--lp-folds` / `--lp-epochs` | `shift_proof_ens` / `10` / `500` | Architecture, K-Fold CV et époques du prédicteur de loss |
+| `--model` / `--epochs` / `--patience` | `nano` / `100` / `35` | Variante RF-DETR, époques max et patience d'early stopping (`min_delta=0.0005`) |
+| `--lr` / `--lr-encoder` / `--lr-scheduler` | `3.2e-4` / `4.0e-4` / `cosine` | Recette de convergence RF-DETR (`warmup=3.0`, `wd=5e-4`, `drop_path=0.05`, `aug=light`) |
+| `--lp-arch` / `--tabpfn-version` | `tabpfn` / `v3.5` | Prédicteur : `tabpfn` (Full-Fit local unique, défaut) ou `shift_proof_ens` (DL 10-Fold legacy) |
+| `--ucb-kappa` / `--density-alpha` | `0.5` / `0.50` | Bonus d'incertitude UCB (`pred + κ·std_q`) et pondération de densité d'objets |
 
 </details>
 
 <details>
-<summary><b>🛠️ Exécution manuelle pas à pas (RF-DETR & YOLOv12n)</b></summary>
+<summary><b>🛠️ Exécution manuelle pas à pas (RF-DETR + TabPFN v3.5 & YOLOv12n)</b></summary>
 
 <br/>
 
-**🟣 Étapes individuelles RF-DETR :**
+**🟣 Étapes individuelles RF-DETR + TabPFN v3.5 :**
 ```bash
 # 0. Créer le split 4-way anti-biais (200 train / 200 val fixe / 2000 test gelé / 7563 pool)
-python scripts/RF_DETR/split_dataset.py --n-train 200 --n-val 200 --n-test 2000 --seed 42 --dest data_bench_al
+python scripts/RF_DETR/split_dataset.py --n-train 200 --n-val 200 --n-test 2000 --seed 42 --dest data_bench_al_tabpfn_4add
 
-# 1. Entraîner RF-DETR sur train + val fixe
+# 1. Entraîner RF-DETR Nano avec la recette de convergence
 python scripts/RF_DETR/training/train_rf_detr.py \
-    --data data_bench_al/data.yaml --model nano --epochs 300 --batch 8 --grad-accum-steps 2 \
-    --patience 15 --seed 42 --project runs/rf_detr/training --name rf_detr_bench_al --exist-ok
+    --data data_bench_al_tabpfn_4add/data.yaml --model nano --epochs 100 --batch 8 --grad-accum-steps 2 \
+    --lr 3.2e-4 --lr-encoder 4.0e-4 --weight-decay 5e-4 --lr-scheduler cosine --warmup-epochs 3.0 \
+    --lr-min-factor 0.01 --lr-vit-layer-decay 0.80 --lr-component-decay 0.70 --drop-path 0.05 \
+    --ema-decay 0.994 --ema-tau 100 --clip-max-norm 0.1 --aug-preset light \
+    --patience 35 --min-delta 0.0005 --pin-memory --persistent-workers --seed 42 \
+    --project runs/rf_detr/training --name rf_detr_bench_al_tabpfn_4add --exist-ok
 
-# 2. Extraire les 171 features + losses exactes sur train + val
+# 2. Évaluer sur le frozen test (--no-tta) & extraire train+val et pool (avec TTA 4 vues)
 python scripts/RF_DETR/active_learning/extract_features_and_loss.py \
-    --weights runs/rf_detr/training/rf_detr_bench_al/weights/best.pth \
-    --data-dir data_bench_al --splits train val \
-    --out data_bench_al/al_features_rf_detr_trainval.npz
-
-# 3. Évaluer sur le frozen test (impartial) & extraire le pool d'acquisition (avec TTA)
-python scripts/RF_DETR/active_learning/extract_features_and_loss.py \
-    --weights runs/rf_detr/training/rf_detr_bench_al/weights/best.pth \
-    --data-dir data_bench_al --splits test --no-tta \
-    --ref-npz data_bench_al/al_features_rf_detr_trainval.npz \
-    --out data_bench_al/al_features_rf_detr_test_eval.npz \
-    --metrics-csv performances_bench_al.csv
+    --weights runs/rf_detr/training/rf_detr_bench_al_tabpfn_4add/weights/best.pth \
+    --data-dir data_bench_al_tabpfn_4add --splits test --no-tta \
+    --out data_bench_al_tabpfn_4add/al_features_rf_detr_test_eval.npz \
+    --metrics-csv performances_bench_al_tabpfn_4add.csv
 
 python scripts/RF_DETR/active_learning/extract_features_and_loss.py \
-    --weights runs/rf_detr/training/rf_detr_bench_al/weights/best.pth \
-    --data-dir data_bench_al --splits pool \
-    --ref-npz data_bench_al/al_features_rf_detr_trainval.npz \
-    --out data_bench_al/al_features_rf_detr_pool.npz --no-metrics-csv
+    --weights runs/rf_detr/training/rf_detr_bench_al_tabpfn_4add/weights/best.pth \
+    --data-dir data_bench_al_tabpfn_4add --splits train val \
+    --out data_bench_al_tabpfn_4add/al_features_rf_detr_trainval.npz --no-metrics-csv
 
-# 4. Entraîner le prédicteur Shift-Proof (ENS_C_LSE, 10-Fold)
-python scripts/RF_DETR/active_learning/train_loss_predictor.py \
-    --trainval-npz data_bench_al/al_features_rf_detr_trainval.npz \
-    --test-npz data_bench_al/al_features_rf_detr_pool.npz \
-    --arch shift_proof_ens --epochs 500 --n-folds 10 --fusion lse --fusion-beta 1.5 \
-    --out-dir runs/rf_detr/lp_bench_al --metrics-csv performances_bench_al.csv
+python scripts/RF_DETR/active_learning/extract_features_and_loss.py \
+    --weights runs/rf_detr/training/rf_detr_bench_al_tabpfn_4add/weights/best.pth \
+    --data-dir data_bench_al_tabpfn_4add --splits pool \
+    --ref-npz data_bench_al_tabpfn_4add/al_features_rf_detr_trainval.npz \
+    --out data_bench_al_tabpfn_4add/al_features_rf_detr_pool.npz --no-metrics-csv
 
-# 5. Sélectionner et dispatcher 200 images (pool -> train, val fixe)
+# 3. Fit unique TabPFN v3.5 sur 100% train+val & prédiction sur pool + frozen test
+python scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py \
+    --trainval-npz data_bench_al_tabpfn_4add/al_features_rf_detr_trainval.npz \
+    --test-npz data_bench_al_tabpfn_4add/al_features_rf_detr_pool.npz \
+    --extra-eval-npz data_bench_al_tabpfn_4add/al_features_rf_detr_test_eval.npz \
+    --backend local --model-version v3.5 --feature-set ultra \
+    --out-dir runs/rf_detr/lp_bench_al_tabpfn_4add \
+    --metrics-csv performances_bench_al_tabpfn_4add.csv
+
+# 4. Sélectionner et dispatcher 100 images (pool -> train, val fixe)
 python scripts/RF_DETR/active_learning/dispatch_selected_test.py \
-    --predictions runs/rf_detr/lp_bench_al/test_predictions.npz \
-    --test-features-npz data_bench_al/al_features_rf_detr_pool.npz \
-    --data-dir data_bench_al --source-split pool --n-select 200 --val-ratio 0.0 \
+    --predictions runs/rf_detr/lp_bench_al_tabpfn_4add/test_predictions.npz \
+    --test-features-npz data_bench_al_tabpfn_4add/al_features_rf_detr_pool.npz \
+    --data-dir data_bench_al_tabpfn_4add --source-split pool --n-select 100 --val-ratio 0.0 \
     --strategy hybrid --ucb-kappa 0.5 --density-alpha 0.50 --hybrid-pool-mult 4
 ```
 
@@ -413,9 +469,12 @@ bash scripts/yolov12/run_active_learning_loop.sh --max-cycles 10 --n-select 100 
 
 | Ressource | Description |
 | :--- | :--- |
-| 📊 [`performances_bench_al.csv`](performances_bench_al.csv) | Journal complet des 9 cycles Active Learning (détection + métriques prédicteur `ENS_C_LSE`) |
-| 📊 [`performances_bench_random.csv`](performances_bench_random.csv) | Journal complet des 9 cycles Random Baseline sur le même frozen test |
-| 📋 [`performances_bench_al_per_class.csv`](performances_bench_al_per_class.csv) & [`performances_bench_random_per_class.csv`](performances_bench_random_per_class.csv) | Détail `Precision / Recall / F1 / mAP50 / mAP75 / mAP50-95` pour les 20 classes VOC sur les 9 cycles |
+| 📊 [`performances_bench_al_tabpfn_4add.csv`](performances_bench_al_tabpfn_4add.csv) | Journal complet des cycles Active Learning (`TabPFN v3.5 + Hybrid`, détection + ranking prédicteur) |
+| 📊 [`performances_bench_random_tabpfn_4add.csv`](performances_bench_random_tabpfn_4add.csv) | Journal complet des cycles Random Baseline sur le même frozen test (`2 000` images) |
+| 📋 [`performances_bench_al_tabpfn_4add_per_class.csv`](performances_bench_al_tabpfn_4add_per_class.csv) & [`performances_bench_random_tabpfn_4add_per_class.csv`](performances_bench_random_tabpfn_4add_per_class.csv) | Détail `Precision / Recall / F1 / mAP50 / mAP75 / mAP50-95` pour les 20 classes PASCAL VOC |
 | 🚀 [`scripts/RF_DETR/run_benchmark_al_vs_random.sh`](scripts/RF_DETR/run_benchmark_al_vs_random.sh) | Script automatisé pour lancer ou prolonger le benchmark AL vs Random |
-| 🟣 [`scripts/RF_DETR/README.md`](scripts/RF_DETR/README.md) | Documentation technique complète du pipeline **RF-DETR** |
-| 🔵 [`scripts/yolov12/README.md`](scripts/yolov12/README.md) | Documentation technique complète du pipeline **YOLOv12n** |
+| 🔮 [`scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py`](scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py) | Prédicteur de loss `TabPFN v3.5` (Full-Fit unique local + comparateur `--compare-only`) |
+| ⚔️ [`scripts/RF_DETR/compare_loss_predictors.sh`](scripts/RF_DETR/compare_loss_predictors.sh) | Script de comparaison directe `TabPFN v3.5` vs `Shift-Proof DL` |
+| 📈 [`scripts/RF_DETR/plot_benchmark_results.py`](scripts/RF_DETR/plot_benchmark_results.py) | Générateur automatique des 4 tableaux de bord du benchmark |
+| 🟣 [`scripts/RF_DETR/README.md`](scripts/RF_DETR/README.md) | Documentation technique du pipeline **RF-DETR** |
+| 🔵 [`scripts/yolov12/README.md`](scripts/yolov12/README.md) | Documentation technique du pipeline **YOLOv12n** |

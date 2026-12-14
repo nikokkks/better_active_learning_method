@@ -280,9 +280,19 @@ echo " Dispatch:    ${N_SELECT} imgs/cycle (source=${POOL_SPLIT}, val_ratio=${VA
 echo " Metrics CSV: ${METRICS_CSV}"
 echo "========================================================================"
 
+# Décalage d'archivage pour préserver cycle_1..N lors d'une reprise (--mode resume)
+BASE_CYCLE_OFFSET=0
+if [[ -f "${METRICS_CSV}" ]]; then
+  prev_rows="$(tail -n +2 "${METRICS_CSV}" | grep -c '[^[:space:]]' || true)"
+  if [[ "${prev_rows}" =~ ^[0-9]+$ ]]; then
+    BASE_CYCLE_OFFSET="${prev_rows}"
+  fi
+fi
+
 cycle=0
 while true; do
   cycle=$((cycle + 1))
+  archive_cycle=$((BASE_CYCLE_OFFSET + cycle))
   if (( MAX_CYCLES > 0 && cycle > MAX_CYCLES )); then
     echo "[$(timestamp)] Nombre maximal de cycles atteint (${MAX_CYCLES}). Fin."
     break
@@ -343,10 +353,10 @@ while true; do
 
   # Archive par cycle les courbes d'époques RF-DETR pour ne pas les écraser au cycle suivant
   if [[ -f "runs/rf_detr/training/${RUN_NAME}/metrics.csv" ]]; then
-    cp -f "runs/rf_detr/training/${RUN_NAME}/metrics.csv" "runs/rf_detr/training/${RUN_NAME}/cycle_${cycle}_metrics.csv"
+    cp -f "runs/rf_detr/training/${RUN_NAME}/metrics.csv" "runs/rf_detr/training/${RUN_NAME}/cycle_${archive_cycle}_metrics.csv"
   fi
   if [[ -f "runs/rf_detr/training/${RUN_NAME}/best_epoch_summary.json" ]]; then
-    cp -f "runs/rf_detr/training/${RUN_NAME}/best_epoch_summary.json" "runs/rf_detr/training/${RUN_NAME}/cycle_${cycle}_best_epoch_summary.json"
+    cp -f "runs/rf_detr/training/${RUN_NAME}/best_epoch_summary.json" "runs/rf_detr/training/${RUN_NAME}/cycle_${archive_cycle}_best_epoch_summary.json"
   fi
 
   if [[ "${STRATEGY}" == "random" ]]; then
@@ -445,8 +455,8 @@ while true; do
       "${PYTHON}" scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py "${tabpfn_args[@]}"
 
       # Archive par cycle les plots et prédictions TabPFN v3.5
-      mkdir -p "${LP_OUT_DIR}/cycle_${cycle}"
-      cp -f "${LP_OUT_DIR}"/*.png "${LP_OUT_DIR}"/*.csv "${LP_OUT_DIR}/history_and_metrics.json" "${LP_OUT_DIR}/cycle_${cycle}/" 2>/dev/null || true
+      mkdir -p "${LP_OUT_DIR}/cycle_${archive_cycle}"
+      cp -f "${LP_OUT_DIR}"/*.png "${LP_OUT_DIR}"/*.csv "${LP_OUT_DIR}/history_and_metrics.json" "${LP_OUT_DIR}/cycle_${archive_cycle}/" 2>/dev/null || true
     else
       echo "[$(timestamp)] [Cycle #${cycle} - Étape 4] Entraînement du prédicteur de loss Shift-Proof (${LP_ARCH}, ${LP_FOLDS}-fold -> ${POOL_SPLIT})..."
       lp_args=(

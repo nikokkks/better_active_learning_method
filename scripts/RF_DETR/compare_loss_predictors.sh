@@ -2,7 +2,7 @@
 # Entraînement & Comparaison directe des deux prédicteurs de loss Active Learning (RF-DETR) :
 #   1. Étape 1/3 (TabPFN 3.5 local via la bibliothèque `tabpfn`) :
 #        scripts/RF_DETR/active_learning/train_loss_predictor_tabpfn.py
-#        (Fit sur 100% train+val + prédictions toutes données + K-fold OOF) — lancé AVANT le K-fold DL/ResNet
+#        (1 seul fit sur 100% train+val + prédictions toutes données, sans K-fold) — lancé AVANT le K-fold DL/ResNet
 #   2. Étape 2/3 (K-Fold DL / ResidualMLP Shift-Proof) :
 #        scripts/RF_DETR/active_learning/train_loss_predictor.py
 #   3. Étape 3/3 (Comparaison visuelle & métriques) :
@@ -72,7 +72,6 @@ TABPFN_PRED_STAT="mean"       # mean | median
 TABPFN_N_ESTIMATORS="auto"
 TABPFN_FIT_MODE="fit_preprocessors"
 TABPFN_PREDICT_BATCH=""       # vide -> auto (0 pour tabpfn-client parallèle, 1024 pour local)
-TABPFN_OOF_FOLDS=5            # 0 = Full-Fit uniquement (sans OOF CV)
 TABPFN_ADD_SPLIT_FEATURE=0
 TABPFN_PREDICT_SUBLOSSES=0
 
@@ -126,7 +125,6 @@ Contrôle d'exécution :
   --n-estimators N            Nombre de passes d'ensemble ('auto' ou entier ; défaut: auto)
   --fit-mode MODE             fit_preprocessors (défaut) | fit_with_cache | low_memory
   --predict-batch-size N      Taille de chunk pour predict() (défaut: auto)
-  --tabpfn-oof-folds N        Folds OOF CV pour TabPFN (défaut: 5 ; 0 = Full-Fit seul)
   --add-split-feature         Ajoute l'indicateur is_unseen_split (0=train, 1=val/pool/test)
   --predict-sublosses         Prédit aussi box/cls/giou avec TabPFN
 
@@ -173,7 +171,6 @@ while [[ $# -gt 0 ]]; do
     --n-estimators)        TABPFN_N_ESTIMATORS="$2"; shift 2 ;;
     --fit-mode)            TABPFN_FIT_MODE="$2"; shift 2 ;;
     --predict-batch-size)  TABPFN_PREDICT_BATCH="$2"; shift 2 ;;
-    --tabpfn-oof-folds)    TABPFN_OOF_FOLDS="$2"; shift 2 ;;
     --add-split-feature)   TABPFN_ADD_SPLIT_FEATURE=1; shift ;;
     --predict-sublosses)   TABPFN_PREDICT_SUBLOSSES=1; shift ;;
     --dl-arch)             DL_ARCH="$2"; shift 2 ;;
@@ -314,7 +311,6 @@ if (( COMPARE_ONLY == 0 && SKIP_TABPFN == 0 )); then
     --pred-stat "${TABPFN_PRED_STAT}"
     --n-estimators "${TABPFN_N_ESTIMATORS}"
     --fit-mode "${TABPFN_FIT_MODE}"
-    --oof-folds "${TABPFN_OOF_FOLDS}"
     --seed "${SEED}"
     --no-metrics-csv
   )
@@ -421,10 +417,10 @@ run_cmd "${COMP_CMD[@]}"
 echo ""
 echo "========================================================================"
 echo "[$(timestamp)] Terminé !"
-echo "  1. Plots TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}) : ${TABPFN_DIR}/"
+echo "  1. Plots TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 1x Full-Fit train+val) : ${TABPFN_DIR}/"
 echo "     - moving_average_sorted_trainval_fullfit.png"
-echo "     - moving_average_sorted_oof.png"
-echo "     - moving_average_sorted_yolo_val.png"
+echo "     - moving_average_sorted_train_fullfit.png"
+echo "     - moving_average_sorted_val_fullfit.png"
 echo "     - moving_average_sorted_test.png"
 echo "     - moving_average_sorted_all_data.png"
 echo "     - tabpfn_fits_overview.png"

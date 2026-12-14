@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""TabPFN 3.5 Loss Predictor (local `tabpfn` library) + Direct Comparison vs train_loss_predictor.py.
+"""TabPFN 3.5 Loss Predictor (local `tabpfn` library, single Full-Fit on train+val) + Comparison vs DL.
 
 Uses the local `tabpfn` package by default (`--backend local`, `ModelVersion.V3_5`, optional `--backend client`),
-fits TabPFN 3.5 on 100% of extracted `train + val` data, predicts on ALL available data (`train`, `val`,
-`test`/`pool`, optional `--extra-eval-npz`, and combined `all_data`), optionally computes leak-free
-K-Fold Out-Of-Fold (OOF) predictions on `train + val` for an honest comparison against
-`train_loss_predictor.py`, and generates:
+performs a SINGLE fit of TabPFN 3.5 on 100% of extracted `train + val` data (no K-fold), predicts on ALL
+available data (`train`, `val`, `test`/`pool`, optional `--extra-eval-npz`, and combined `all_data`),
+and generates:
   1. Individual Moving Average + Active Learning Gain Curve plots matching `train_loss_predictor.py`:
-     - `moving_average_sorted_trainval_fullfit.png` (full-fit on train+val)
+     - `moving_average_sorted_trainval_fullfit.png` (single full-fit on train+val)
      - `moving_average_sorted_train_fullfit.png` & `moving_average_sorted_val_fullfit.png`
-     - `moving_average_sorted_oof.png` & `moving_average_sorted_yolo_val.png` (when `--oof-folds >= 2`)
-     - `moving_average_sorted_test.png` (full-fit on test/pool)
+     - `moving_average_sorted_test.png` (full-fit predictions on test/pool)
      - `moving_average_sorted_all_data.png` (full-fit across train + val + test/pool combined)
-     - `tabpfn_fits_overview.png` (multi-fit overview + predicted-vs-true calibration with q10-q90 band)
+     - `tabpfn_fits_overview.png` (2x2 overview across splits + predicted-vs-true calibration with q10-q90 band)
   2. Direct overlay comparison plots against an existing `train_loss_predictor.py` run (`--compare-dir`):
-     - `comparison_moving_average_test.png` (Shift-Proof DL vs TabPFN 3.5 Full-Fit vs K-Fold vs Oracle)
-     - `comparison_moving_average_trainval_fits.png` (DL OOF vs TabPFN OOF vs TabPFN Full-Fit on train+val & val)
+     - `comparison_moving_average_test.png` (Shift-Proof DL vs TabPFN 3.5 Full-Fit vs Oracle)
+     - `comparison_moving_average_trainval_fits.png` (DL OOF vs TabPFN 3.5 Full-Fit on train+val & val)
      - `comparison_metrics_and_agreement.png` (Bar chart of AL metrics + DL vs TabPFN rank agreement & Top-K overlap)
      - `comparison_summary.json` & `comparison_summary.csv`
 
@@ -66,7 +64,6 @@ try:
     )
     from scripts.RF_DETR.active_learning.train_loss_predictor import (
         load_al_npz,
-        make_stratified_folds,
         moving_average_and_std,
         ndcg_at_frac,
         plot_moving_average_sorted,
@@ -89,7 +86,6 @@ except ImportError:
     )
     from train_loss_predictor import (
         load_al_npz,
-        make_stratified_folds,
         moving_average_and_std,
         ndcg_at_frac,
         plot_moving_average_sorted,
@@ -878,17 +874,15 @@ def plot_tabpfn_fits_overview(
     tv_y: np.ndarray,
     tv_splits: np.ndarray,
     tv_full_pred: np.ndarray,
-    tv_oof_pred: np.ndarray | None,
     te_y: np.ndarray | None,
     te_full_pred: np.ndarray | None,
     te_q10: np.ndarray | None,
     te_q90: np.ndarray | None,
-    te_kfold_pred: np.ndarray | None,
     out_path: Path,
     model_label: str = "TabPFN 3.5",
     window: int | None = None,
 ) -> None:
-    """Plot a 2x2 overview comparing all TabPFN 3.5 fits (Full-Fit vs OOF vs Test + calibration)."""
+    """Plot a 2x2 overview of the single TabPFN 3.5 Full-Fit across train+val, val, test/pool + calibration."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -923,35 +917,35 @@ def plot_tabpfn_fits_overview(
         ax.grid(True, alpha=0.3)
         ax.legend(loc="upper left", fontsize=8.3)
 
-    # Panel 1: train+val (Full-Fit vs OOF)
-    tv_curves: list[tuple[str, np.ndarray, str, str]] = [
-        (f"{model_label} Full-Fit (in-sample)", tv_full_pred, "#dc2626", "-"),
-    ]
-    if tv_oof_pred is not None and np.any(np.isfinite(tv_oof_pred)):
-        tv_curves.append((f"{model_label} K-Fold OOF", tv_oof_pred, "#2563eb", "-"))
-    _ma_panel(ax_tv, tv_y, tv_curves, "Train + Val — Full-Fit vs K-Fold OOF")
+    # Panel 1: train+val (Full-Fit)
+    _ma_panel(
+        ax_tv,
+        tv_y,
+        [(f"{model_label} Full-Fit (in-sample)", tv_full_pred, "#dc2626", "-")],
+        "Train + Val — Fit unique sur 100% train+val",
+    )
 
-    # Panel 2: RF-DETR unseen val only
+    # Panel 2: RF-DETR val split (Full-Fit)
     val_mask = tv_splits == 1
     if int(np.sum(val_mask)) >= 5:
-        val_curves: list[tuple[str, np.ndarray, str, str]] = [
-            (f"{model_label} Full-Fit (vu au fit)", tv_full_pred[val_mask], "#dc2626", "-"),
-        ]
-        if tv_oof_pred is not None and np.any(np.isfinite(tv_oof_pred[val_mask])):
-            val_curves.append((f"{model_label} K-Fold OOF (non vu)", tv_oof_pred[val_mask], "#2563eb", "-"))
-        _ma_panel(ax_val, tv_y[val_mask], val_curves, "RF-DETR Val — Full-Fit vs K-Fold OOF")
+        _ma_panel(
+            ax_val,
+            tv_y[val_mask],
+            [(f"{model_label} Full-Fit (vu au fit)", tv_full_pred[val_mask], "#dc2626", "-")],
+            "RF-DETR Val — Fit unique",
+        )
     else:
         ax_val.text(0.5, 0.5, "Split val absent", ha="center", va="center", transform=ax_val.transAxes)
         ax_val.set_title("RF-DETR Val", fontsize=11, fontweight="bold")
 
-    # Panel 3: Test / Pool (Full-Fit vs K-Fold Ensemble)
+    # Panel 3: Test / Pool (unseen)
     if te_y is not None and te_full_pred is not None and np.any(np.isfinite(te_y)):
-        te_curves: list[tuple[str, np.ndarray, str, str]] = [
-            (f"{model_label} Full-Fit (100% train+val)", te_full_pred, "#dc2626", "-"),
-        ]
-        if te_kfold_pred is not None and np.any(np.isfinite(te_kfold_pred)):
-            te_curves.append((f"{model_label} K-Fold Ensemble", te_kfold_pred, "#7c3aed", "-."))
-        _ma_panel(ax_te, te_y, te_curves, "Test / Pool — Full-Fit vs K-Fold Ensemble")
+        _ma_panel(
+            ax_te,
+            te_y,
+            [(f"{model_label} Full-Fit (100% train+val)", te_full_pred, "#dc2626", "-")],
+            "Test / Pool (non vu) — Prédiction Full-Fit",
+        )
     else:
         ax_te.text(0.5, 0.5, "Labels test absents", ha="center", va="center", transform=ax_te.transAxes)
         ax_te.set_title("Test / Pool", fontsize=11, fontweight="bold")
@@ -1022,7 +1016,7 @@ def _load_pred_npz_aligned(npz_path: Path) -> dict[str, Any] | None:
 def _align_two_prediction_dicts(
     dl_d: dict[str, Any],
     tab_d: dict[str, Any],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Align DL and TabPFN predictions by exact image_ids order."""
     dl_ids = [str(x) for x in dl_d["image_ids"].tolist()]
     tab_ids = [str(x) for x in tab_d["image_ids"].tolist()]
@@ -1047,12 +1041,7 @@ def _align_two_prediction_dicts(
         yt = tab_d["y_loss_total_true"][tab_idx].astype(np.float64)
     yp_dl = dl_d["pred_loss_total"][dl_idx].astype(np.float64)
     yp_tab = tab_d["pred_loss_total"][tab_idx].astype(np.float64)
-    yp_tab_kf = (
-        tab_d["pred_loss_total_kfold_ens"][tab_idx].astype(np.float64)
-        if "pred_loss_total_kfold_ens" in tab_d
-        else None
-    )
-    return yt, yp_dl, yp_tab, common_ids, yp_tab_kf
+    return yt, yp_dl, yp_tab, common_ids
 
 
 def generate_comparison_suite(
@@ -1072,14 +1061,11 @@ def generate_comparison_suite(
     compare_out_dir.mkdir(parents=True, exist_ok=True)
 
     dl_hist_path = dl_dir / "history_and_metrics.json"
-    tab_hist_path = tabpfn_dir / "history_and_metrics.json"
     dl_hist = json.loads(dl_hist_path.read_text(encoding="utf-8")) if dl_hist_path.is_file() else {}
-    tab_hist = json.loads(tab_hist_path.read_text(encoding="utf-8")) if tab_hist_path.is_file() else {}
 
     dl_te = _load_pred_npz_aligned(dl_dir / "test_predictions.npz")
     tab_te = _load_pred_npz_aligned(tabpfn_dir / "test_predictions.npz")
     dl_oof = _load_pred_npz_aligned(dl_dir / "oof_predictions.npz")
-    tab_oof = _load_pred_npz_aligned(tabpfn_dir / "oof_predictions.npz")
     tab_tv_full = _load_pred_npz_aligned(tabpfn_dir / "trainval_fullfit_predictions.npz")
 
     comparison_report: dict[str, Any] = {
@@ -1093,18 +1079,14 @@ def generate_comparison_suite(
     # Plot 1: Test / Pool Overlay (Moving Average + Cumulative AL Gain)
     # ------------------------------------------------------------------
     if dl_te is not None and tab_te is not None:
-        yt, yp_dl, yp_tab, common_ids, yp_tab_kf = _align_two_prediction_dicts(dl_te, tab_te)
+        yt, yp_dl, yp_tab, common_ids = _align_two_prediction_dicts(dl_te, tab_te)
         valid = np.isfinite(yt) & np.isfinite(yp_dl) & np.isfinite(yp_tab)
         yt, yp_dl, yp_tab = yt[valid], yp_dl[valid], yp_tab[valid]
-        yp_tab_kf_v = (
-            yp_tab_kf[valid] if (yp_tab_kf is not None and np.all(np.isfinite(yp_tab_kf[valid]))) else None
-        )
         n = yt.size
 
         if n >= 5:
             m_dl = compute_prediction_metrics(yt, yp_dl)
             m_tab = compute_prediction_metrics(yt, yp_tab)
-            m_tab_kf = compute_prediction_metrics(yt, yp_tab_kf_v) if yp_tab_kf_v is not None else None
 
             # Rank agreement & Top-K overlap between DL and TabPFN 3.5
             rank_agreement_rho = spearmanr_score(yp_dl, yp_tab)
@@ -1120,7 +1102,6 @@ def generate_comparison_suite(
                 "n_common_images": n,
                 "dl": m_dl,
                 "tabpfn_fullfit": m_tab,
-                "tabpfn_kfold_ens": m_tab_kf,
                 "delta_tabpfn_minus_dl": {
                     "spearman_total": m_tab["spearman_total"] - m_dl["spearman_total"],
                     "kendall_total": m_tab["kendall_total"] - m_dl["kendall_total"],
@@ -1174,16 +1155,6 @@ def generate_comparison_suite(
                 linewidth=2.5,
                 label=f"{tab_label} (ρ={m_tab['spearman_total']:.4f})",
             )
-            if yp_tab_kf_v is not None and m_tab_kf is not None:
-                ma_kf, _ = moving_average_and_std(yt[np.argsort(yp_tab_kf_v)], window=w)
-                ax1.plot(
-                    percentiles,
-                    ma_kf,
-                    color="#7c3aed",
-                    linewidth=2.0,
-                    linestyle="-.",
-                    label=f"TabPFN 3.5 K-Fold Ens (ρ={m_tab_kf['spearman_total']:.4f})",
-                )
             ax1.plot(
                 percentiles,
                 ma_orc,
@@ -1218,9 +1189,6 @@ def generate_comparison_suite(
 
             ax2.plot(frac_sel, cum_dl, color="#1d4ed8", linewidth=2.5, label=f"{dl_label}")
             ax2.plot(frac_sel, cum_tab, color="#dc2626", linewidth=2.5, label=f"{tab_label}")
-            if yp_tab_kf_v is not None:
-                cum_kf = np.cumsum(yt[np.argsort(yp_tab_kf_v)[::-1]]) / total_sum * 100.0
-                ax2.plot(frac_sel, cum_kf, color="#7c3aed", linewidth=2.0, linestyle="-.", label="TabPFN 3.5 K-Fold Ens")
             ax2.plot(frac_sel, cum_orc, color="#16a34a", linewidth=2.2, linestyle="--", label="Oracle")
             ax2.plot([0, 100], [0, 100], color="#6b7280", linestyle=":", linewidth=1.6, label="Aléatoire")
             ax2.axvline(10.0, color="#dc2626", linestyle=":", alpha=0.45)
@@ -1268,33 +1236,25 @@ def generate_comparison_suite(
             fig, (ax_bar, ax_sc) = plt.subplots(1, 2, figsize=(16.0, 5.8), dpi=160)
 
             metric_specs = [
-                ("Spearman ρ", m_dl["spearman_total"], m_tab["spearman_total"], m_tab_kf["spearman_total"] if m_tab_kf else None),
-                ("Kendall τ", m_dl["kendall_total"], m_tab["kendall_total"], m_tab_kf["kendall_total"] if m_tab_kf else None),
-                ("Pearson r", m_dl["pearson_total"], m_tab["pearson_total"], m_tab_kf["pearson_total"] if m_tab_kf else None),
-                ("NDCG@20%", m_dl["ndcg20_total"], m_tab["ndcg20_total"], m_tab_kf["ndcg20_total"] if m_tab_kf else None),
-                ("Top-10% Eff.", m_dl["top10_oracle_capture_ratio"], m_tab["top10_oracle_capture_ratio"], m_tab_kf["top10_oracle_capture_ratio"] if m_tab_kf else None),
-                ("Top-20% Eff.", m_dl["top20_oracle_capture_ratio"], m_tab["top20_oracle_capture_ratio"], m_tab_kf["top20_oracle_capture_ratio"] if m_tab_kf else None),
-                ("Top-100 Eff.", m_dl["top100_oracle_capture_ratio"], m_tab["top100_oracle_capture_ratio"], m_tab_kf["top100_oracle_capture_ratio"] if m_tab_kf else None),
-                ("Top-500 Eff.", m_dl["top500"]["oracle_ratio"], m_tab["top500"]["oracle_ratio"], m_tab_kf["top500"]["oracle_ratio"] if m_tab_kf else None),
+                ("Spearman ρ", m_dl["spearman_total"], m_tab["spearman_total"]),
+                ("Kendall τ", m_dl["kendall_total"], m_tab["kendall_total"]),
+                ("Pearson r", m_dl["pearson_total"], m_tab["pearson_total"]),
+                ("NDCG@20%", m_dl["ndcg20_total"], m_tab["ndcg20_total"]),
+                ("Top-10% Eff.", m_dl["top10_oracle_capture_ratio"], m_tab["top10_oracle_capture_ratio"]),
+                ("Top-20% Eff.", m_dl["top20_oracle_capture_ratio"], m_tab["top20_oracle_capture_ratio"]),
+                ("Top-100 Eff.", m_dl["top100_oracle_capture_ratio"], m_tab["top100_oracle_capture_ratio"]),
+                ("Top-500 Eff.", m_dl["top500"]["oracle_ratio"], m_tab["top500"]["oracle_ratio"]),
             ]
             labels_m = [s[0] for s in metric_specs]
             vals_dl = [s[1] for s in metric_specs]
             vals_tab = [s[2] for s in metric_specs]
-            vals_kf = [s[3] for s in metric_specs] if m_tab_kf is not None else None
 
             x = np.arange(len(labels_m))
-            width = 0.27 if vals_kf is not None else 0.36
-            if vals_kf is not None:
-                b1 = ax_bar.bar(x - width, vals_dl, width, label=dl_label, color="#2563eb", alpha=0.88)
-                b2 = ax_bar.bar(x, vals_tab, width, label=tab_label, color="#dc2626", alpha=0.88)
-                b3 = ax_bar.bar(x + width, vals_kf, width, label="TabPFN 3.5 K-Fold Ens", color="#7c3aed", alpha=0.85)
-                bar_groups = [b1, b2, b3]
-            else:
-                b1 = ax_bar.bar(x - width / 2, vals_dl, width, label=dl_label, color="#2563eb", alpha=0.88)
-                b2 = ax_bar.bar(x + width / 2, vals_tab, width, label=tab_label, color="#dc2626", alpha=0.88)
-                bar_groups = [b1, b2]
+            width = 0.36
+            b1 = ax_bar.bar(x - width / 2, vals_dl, width, label=dl_label, color="#2563eb", alpha=0.88)
+            b2 = ax_bar.bar(x + width / 2, vals_tab, width, label=tab_label, color="#dc2626", alpha=0.88)
 
-            for grp in bar_groups:
+            for grp in (b1, b2):
                 for rect in grp:
                     h = rect.get_height()
                     if np.isfinite(h):
@@ -1304,7 +1264,7 @@ def generate_comparison_suite(
                             f"{h:.3f}",
                             ha="center",
                             va="bottom",
-                            fontsize=6.8,
+                            fontsize=7.2,
                             rotation=90,
                         )
             ax_bar.set_xticks(x)
@@ -1352,7 +1312,7 @@ def generate_comparison_suite(
             comparison_report["plots"].append(str(p3.resolve()))
 
     # ------------------------------------------------------------------
-    # Plot 2: Train+Val & Unseen Val Fits Overlay (DL OOF vs TabPFN OOF vs TabPFN Full-Fit)
+    # Plot 2: Train+Val & Unseen Val Fits Overlay (DL OOF vs TabPFN Full-Fit)
     # ------------------------------------------------------------------
     if tab_tv_full is not None:
         yt_tv = tab_tv_full["y_loss_total_true"].astype(np.float64)
@@ -1360,14 +1320,6 @@ def generate_comparison_suite(
         sp_tv = np.array([str(s) for s in tab_tv_full["splits"].tolist()])
         ids_tv = [str(x) for x in tab_tv_full["image_ids"].tolist()]
         n_tv = yt_tv.size
-
-        yp_tab_oof_aligned: np.ndarray | None = None
-        if tab_oof is not None and "pred_loss_total" in tab_oof:
-            tab_oof_map = {str(x): i for i, x in enumerate(tab_oof["image_ids"].tolist())}
-            if all(k in tab_oof_map for k in ids_tv):
-                yp_tab_oof_aligned = np.array(
-                    [float(tab_oof["pred_loss_total"][tab_oof_map[k]]) for k in ids_tv], dtype=np.float64
-                )
 
         yp_dl_oof_aligned: np.ndarray | None = None
         if dl_oof is not None and "pred_loss_total" in dl_oof:
@@ -1405,14 +1357,6 @@ def generate_comparison_suite(
             ma_tf, _ = moving_average_and_std(yt_m[np.argsort(yp_tf)], window=w_m)
             ax.plot(pct_m, ma_tf, color="#dc2626", linewidth=2.4, label=f"TabPFN 3.5 Full-Fit in-sample (ρ={rho_tf:.4f})")
 
-            # TabPFN K-Fold OOF
-            if yp_tab_oof_aligned is not None:
-                yp_to = yp_tab_oof_aligned[mask][valid_m]
-                if np.all(np.isfinite(yp_to)):
-                    rho_to = spearmanr_score(yt_m, yp_to)
-                    ma_to, _ = moving_average_and_std(yt_m[np.argsort(yp_to)], window=w_m)
-                    ax.plot(pct_m, ma_to, color="#7c3aed", linewidth=2.3, linestyle="-.", label=f"TabPFN 3.5 K-Fold OOF (ρ={rho_to:.4f})")
-
             # Shift-Proof DL OOF
             if yp_dl_oof_aligned is not None:
                 yp_do = yp_dl_oof_aligned[mask][valid_m]
@@ -1442,7 +1386,7 @@ def generate_comparison_suite(
         _plot_fit_overlay(
             ax_all_tv,
             np.ones(n_tv, dtype=bool),
-            "Comparaison des fits — Train + Val (Full-Fit vs OOF)",
+            "Comparaison des fits — Train + Val (TabPFN Full-Fit vs DL OOF)",
             dl_scalar_rho=dl_oof_json.get("total"),
         )
         _plot_fit_overlay(
@@ -1463,12 +1407,6 @@ def generate_comparison_suite(
             "tabpfn_fullfit_spearman_val": spearmanr_score(yt_tv[sp_tv == "val"], yp_tab_full[sp_tv == "val"])
             if int(np.sum(sp_tv == "val")) >= 3
             else float("nan"),
-            "tabpfn_oof_spearman_trainval": spearmanr_score(yt_tv, yp_tab_oof_aligned)
-            if yp_tab_oof_aligned is not None
-            else float("nan"),
-            "tabpfn_oof_spearman_val": spearmanr_score(yt_tv[sp_tv == "val"], yp_tab_oof_aligned[sp_tv == "val"])
-            if (yp_tab_oof_aligned is not None and int(np.sum(sp_tv == "val")) >= 3)
-            else float("nan"),
             "dl_oof_spearman_trainval": spearmanr_score(yt_tv, yp_dl_oof_aligned)
             if yp_dl_oof_aligned is not None
             else float(dl_oof_json.get("total", float("nan"))),
@@ -1482,18 +1420,18 @@ def generate_comparison_suite(
     json_path.write_text(json.dumps(comparison_report, indent=2) + "\n", encoding="utf-8")
 
     csv_path = compare_out_dir / "comparison_summary.csv"
-    rows: list[tuple[str, Any, Any, Any]] = []
+    rows: list[tuple[str, Any, Any]] = []
     if "trainval_comparison" in comparison_report:
         tvc = comparison_report["trainval_comparison"]
         rows.extend(
             [
-                ("OOF Spearman (train+val)", tvc["dl_oof_spearman_trainval"], tvc["tabpfn_oof_spearman_trainval"], tvc["tabpfn_fullfit_spearman_trainval"]),
-                ("OOF Spearman (RF-DETR val)", tvc["dl_oof_spearman_val"], tvc["tabpfn_oof_spearman_val"], tvc["tabpfn_fullfit_spearman_val"]),
+                ("Train+Val Spearman (DL OOF / TabPFN FullFit)", tvc["dl_oof_spearman_trainval"], tvc["tabpfn_fullfit_spearman_trainval"]),
+                ("RF-DETR Val Spearman (DL OOF / TabPFN FullFit)", tvc["dl_oof_spearman_val"], tvc["tabpfn_fullfit_spearman_val"]),
             ]
         )
     if "test_comparison" in comparison_report:
         tc = comparison_report["test_comparison"]
-        md, mt, mk = tc["dl"], tc["tabpfn_fullfit"], tc.get("tabpfn_kfold_ens")
+        md, mt = tc["dl"], tc["tabpfn_fullfit"]
         for name, key in [
             ("Test Spearman total", "spearman_total"),
             ("Test Kendall tau", "kendall_total"),
@@ -1507,31 +1445,29 @@ def generate_comparison_suite(
             ("Test Top-100 Oracle Eff.", "top100_oracle_capture_ratio"),
             ("Test Top-100 in True Top-5%", "top100_in_true_top5_rate"),
         ]:
-            rows.append((name, md.get(key, ""), mk.get(key, "") if mk else "", mt.get(key, "")))
+            rows.append((name, md.get(key, ""), mt.get(key, "")))
 
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         w_csv = csv.writer(f)
-        w_csv.writerow(["metric", "shift_proof_dl", "tabpfn_3_5_kfold_oof_ens", "tabpfn_3_5_fullfit"])
+        w_csv.writerow(["metric", "shift_proof_dl", "tabpfn_3_5_fullfit"])
         for r in rows:
             w_csv.writerow(
                 [
                     r[0],
                     f"{r[1]:.6f}" if isinstance(r[1], float) and math.isfinite(r[1]) else r[1],
                     f"{r[2]:.6f}" if isinstance(r[2], float) and math.isfinite(r[2]) else r[2],
-                    f"{r[3]:.6f}" if isinstance(r[3], float) and math.isfinite(r[3]) else r[3],
                 ]
             )
 
     print("\n========================================================================")
-    print(" COMPARAISON DIRECTE : Shift-Proof DL vs TabPFN 3.5")
+    print(" COMPARAISON DIRECTE : Shift-Proof DL vs TabPFN 3.5 (Full-Fit train+val)")
     print("========================================================================")
-    print(f"{'Métrique':<32s} | {'DL (K-Fold)':>12s} | {'TabPFN OOF/KF':>13s} | {'TabPFN FullFit':>14s}")
+    print(f"{'Métrique':<46s} | {'DL (K-Fold)':>12s} | {'TabPFN FullFit':>14s}")
     print("-" * 80)
-    for m_name, v_dl, v_kf, v_tf in rows:
+    for m_name, v_dl, v_tf in rows:
         s_dl = f"{v_dl:.4f}" if isinstance(v_dl, float) and math.isfinite(v_dl) else "—"
-        s_kf = f"{v_kf:.4f}" if isinstance(v_kf, float) and math.isfinite(v_kf) else "—"
         s_tf = f"{v_tf:.4f}" if isinstance(v_tf, float) and math.isfinite(v_tf) else "—"
-        print(f"{m_name:<32s} | {s_dl:>12s} | {s_kf:>13s} | {s_tf:>14s}")
+        print(f"{m_name:<46s} | {s_dl:>12s} | {s_tf:>14s}")
     print("-" * 80)
     print(f"Comparison JSON : {json_path.resolve()}")
     print(f"Comparison CSV  : {csv_path.resolve()}")
@@ -1542,7 +1478,7 @@ def generate_comparison_suite(
 
 
 # ---------------------------------------------------------------------------
-# Main TabPFN 3.5 training & prediction pipeline
+# Main TabPFN 3.5 single Full-Fit training & prediction pipeline
 # ---------------------------------------------------------------------------
 
 
@@ -1564,7 +1500,6 @@ def train_and_evaluate_tabpfn(
     n_estimators: str | int = "auto",
     fit_mode: str = "fit_preprocessors",
     predict_batch_size: int | None = None,
-    oof_folds: int = 0,
     seed: int = 42,
     ma_window: int | None = None,
     device_str: str = "auto",
@@ -1573,7 +1508,7 @@ def train_and_evaluate_tabpfn(
     metrics_csv: Path | None = None,
     disable_metrics_csv: bool = False,
 ) -> dict[str, Any]:
-    """Fit TabPFN 3.5 on all train+val (+ optional K-fold OOF), predict all splits, plot & compare."""
+    """Single Full-Fit of TabPFN 3.5 on 100% of train+val, predict all splits, plot & compare."""
     t0 = time.perf_counter()
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -1625,14 +1560,14 @@ def train_and_evaluate_tabpfn(
         f"| n_estimators={n_estimators} | fit_mode={fit_mode} | device={device}"
     )
     print(
-        f"[init] oof_folds={oof_folds} | add_split_feature={add_split_feature} "
+        f"[init] single Full-Fit (no K-fold) | add_split_feature={add_split_feature} "
         f"| predict_sublosses={predict_sublosses} | predict_batch_size={eff_predict_bs}"
     )
 
     # ------------------------------------------------------------------
-    # Step 1: Full-Fit on 100% of train + val -> predict ALL splits
+    # Single Full-Fit on 100% of train + val -> predict ALL splits
     # ------------------------------------------------------------------
-    print("\n--- [1/2] Full-Fit TabPFN on 100% of train+val ---")
+    print("\n--- Full-Fit unique TabPFN sur 100% de train+val ---")
     all_idx = np.arange(n_tv, dtype=np.int64)
     dummy_va = np.array([0], dtype=np.int64)
     X_tv_full, _, X_te_full, feat_names_used = _build_features_for_split(
@@ -1711,103 +1646,6 @@ def train_and_evaluate_tabpfn(
         print(f"     done in {time.perf_counter() - t_sub:.1f}s")
 
     # ------------------------------------------------------------------
-    # Step 2 (Optional): Stratified K-Fold OOF CV on train+val (leak-free)
-    # ------------------------------------------------------------------
-    oof_pred_total: np.ndarray | None = None
-    oof_pred_std: np.ndarray | None = None
-    te_kfold_pred_total: np.ndarray | None = None
-    te_kfold_pred_std: np.ndarray | None = None
-    fold_metrics_list: list[dict[str, Any]] = []
-
-    if oof_folds >= 2:
-        print(f"\n--- [2/2] Stratified {oof_folds}-Fold OOF CV ({model_label}, leak-free) ---")
-        folds = make_stratified_folds(tv["split_ids"], tv["y_mat"][:, 0], n_folds=oof_folds, seed=seed)
-        oof_pred_total = np.full(n_tv, np.nan, dtype=np.float32)
-        oof_pred_std = np.full(n_tv, np.nan, dtype=np.float32)
-        te_fold_preds: list[np.ndarray] = []
-
-        for f_idx, (tr_idx, va_idx) in enumerate(folds, start=1):
-            t_f = time.perf_counter()
-            X_tr_f, X_va_f, X_te_f, _ = _build_features_for_split(
-                tv=tv,
-                te=te,
-                tr_idx=tr_idx,
-                va_idx=va_idx,
-                feature_set=feature_set,
-                add_split_feature=add_split_feature,
-                stateless_tv=stateless_tv,
-                stateless_te=stateless_te,
-            )
-            y_tr_f, t_info_f = _transform_target(tv["y_mat"][tr_idx], tv["split_ids"][tr_idx], target_transform)
-            f_blocks: dict[str, np.ndarray] = {"val": X_va_f}
-            if X_te_f is not None:
-                f_blocks["test"] = X_te_f
-
-            f_res = _fit_and_predict_single_target(
-                X_tr=X_tr_f,
-                y_tr=y_tr_f[:, 0],
-                predict_blocks=f_blocks,
-                backend=resolved_backend,
-                model_version=model_version,
-                model_path=model_path,
-                device=device,
-                n_estimators=n_estimators,
-                fit_mode=fit_mode,
-                predict_batch_size=eff_predict_bs,
-                pred_stat=pred_stat,
-                target_info=t_info_f,
-                seed=seed + f_idx * 31,
-            )
-            oof_pred_total[va_idx] = f_res["val"]["pred"]
-            oof_pred_std[va_idx] = f_res["val"]["std"]
-            if "test" in f_res:
-                te_fold_preds.append(f_res["test"]["pred"])
-
-            rho_va_all = spearmanr_score(tv["y_mat"][va_idx, 0], f_res["val"]["pred"])
-            va_is_yv = tv["split_ids"][va_idx] == 1
-            rho_va_yv = (
-                spearmanr_score(tv["y_mat"][va_idx[va_is_yv], 0], f_res["val"]["pred"][va_is_yv])
-                if int(np.sum(va_is_yv)) >= 3
-                else float("nan")
-            )
-            rho_te_f = (
-                spearmanr_score(te["y_mat"][:, 0], f_res["test"]["pred"])
-                if (has_test_labels and "test" in f_res)
-                else float("nan")
-            )
-            fold_metrics_list.append(
-                {
-                    "fold": f_idx,
-                    "val_spearman": rho_va_all,
-                    "yolo_val_spearman": rho_va_yv,
-                    "test_spearman": rho_te_f,
-                    "elapsed_sec": time.perf_counter() - t_f,
-                }
-            )
-            te_msg = f" | test_ρ={rho_te_f:.4f}" if math.isfinite(rho_te_f) else ""
-            print(
-                f"  Fold {f_idx}/{oof_folds}: val_ρ={rho_va_all:.4f} | unseen_val_ρ={rho_va_yv:.4f}"
-                f"{te_msg} ({time.perf_counter() - t_f:.1f}s)"
-            )
-
-        if te_fold_preds:
-            stacked = np.stack(te_fold_preds, axis=0)
-            te_kfold_pred_total = stacked.mean(axis=0).astype(np.float32)
-            te_kfold_pred_std = stacked.std(axis=0).astype(np.float32)
-
-        np.savez_compressed(
-            out_dir / "oof_predictions.npz",
-            image_ids=np.array(tv["image_ids"]),
-            splits=np.array(tv["splits_str"]),
-            split_ids=tv["split_ids"].astype(np.int64),
-            pred_loss_total=oof_pred_total.astype(np.float32),
-            pred_loss_total_std=oof_pred_std.astype(np.float32),
-            y_loss_total_true=tv["y_mat"][:, 0].astype(np.float32),
-        )
-    else:
-        print("\n--- [2/2] K-Fold OOF skipped (--oof-folds 0) ---")
-
-    # ------------------------------------------------------------------
     # Save predictions for every split + combined ALL DATA
     # ------------------------------------------------------------------
     _save_predictions_bundle(
@@ -1823,11 +1661,6 @@ def train_and_evaluate_tabpfn(
         y_mat=tv["y_mat"],
     )
 
-    test_extra_arrays: dict[str, np.ndarray] = {}
-    if te_kfold_pred_total is not None and te_kfold_pred_std is not None:
-        test_extra_arrays["pred_loss_total_kfold_ens"] = te_kfold_pred_total
-        test_extra_arrays["pred_loss_total_kfold_std"] = te_kfold_pred_std
-
     if te is not None and te_pred_mat is not None:
         _save_predictions_bundle(
             out_npz=out_dir / "test_predictions.npz",
@@ -1840,7 +1673,6 @@ def train_and_evaluate_tabpfn(
             q50=te_total_out["q50"],
             q90=te_total_out["q90"],
             y_mat=te["y_mat"],
-            extra_arrays=test_extra_arrays,
         )
 
     if extra is not None and ex_pred_mat is not None:
@@ -1943,32 +1775,6 @@ def train_and_evaluate_tabpfn(
             window=min(ma_window, 15) if ma_window else max(5, int(np.sum(val_mask)) // 6),
         )
 
-    ma_oof_stats: dict[str, float] = {}
-    oof_rho_total = float("nan")
-    oof_rho_val = float("nan")
-    oof_ndcg_val = float("nan")
-    if oof_pred_total is not None:
-        valid_oof = np.isfinite(oof_pred_total)
-        oof_rho_total = spearmanr_score(tv["y_mat"][valid_oof, 0], oof_pred_total[valid_oof])
-        ma_oof_stats = plot_moving_average_sorted(
-            y_true=tv["y_mat"][valid_oof, 0],
-            y_pred=oof_pred_total[valid_oof],
-            out_path=out_dir / "moving_average_sorted_oof.png",
-            title_prefix=f"{model_label} Out-Of-Fold (train+val)",
-            window=ma_window,
-        )
-        yv_mask = valid_oof & val_mask
-        if int(np.sum(yv_mask)) >= 5:
-            oof_rho_val = spearmanr_score(tv["y_mat"][yv_mask, 0], oof_pred_total[yv_mask])
-            oof_ndcg_val = ndcg_at_frac(tv["y_mat"][yv_mask, 0], oof_pred_total[yv_mask], frac=0.20)
-            plot_moving_average_sorted(
-                y_true=tv["y_mat"][yv_mask, 0],
-                y_pred=oof_pred_total[yv_mask],
-                out_path=out_dir / "moving_average_sorted_yolo_val.png",
-                title_prefix=f"{model_label} OOF — RF-DETR Val (images non vues)",
-                window=min(ma_window, 15) if ma_window else max(5, int(np.sum(yv_mask)) // 6),
-            )
-
     test_summary: dict[str, Any] | None = None
     if te is not None and te_pred_mat is not None:
         test_summary = {
@@ -1994,13 +1800,6 @@ def train_and_evaluate_tabpfn(
             )
             test_summary.update(te_metrics)
             test_summary["moving_average_stats"] = ma_te_stats
-            if te_kfold_pred_total is not None:
-                test_summary["kfold_ensemble"] = compute_prediction_metrics(
-                    y_true=te["y_mat"][:, 0],
-                    y_pred=te_kfold_pred_total,
-                    img_precision=te.get("img_precision_at_025"),
-                    img_f1=te.get("img_f1_at_025"),
-                )
 
     extra_summary: dict[str, Any] | None = None
     if extra is not None and ex_pred_mat is not None and has_extra_labels:
@@ -2033,12 +1832,10 @@ def train_and_evaluate_tabpfn(
         tv_y=tv["y_mat"][:, 0],
         tv_splits=tv["split_ids"],
         tv_full_pred=tv_pred_mat[:, 0],
-        tv_oof_pred=oof_pred_total,
         te_y=te["y_mat"][:, 0] if (te is not None and has_test_labels) else None,
         te_full_pred=te_pred_mat[:, 0] if te_pred_mat is not None else None,
         te_q10=te_total_out.get("q10") if te_total_out else None,
         te_q90=te_total_out.get("q90") if te_total_out else None,
-        te_kfold_pred=te_kfold_pred_total,
         out_path=out_dir / "tabpfn_fits_overview.png",
         model_label=model_label,
         window=ma_window,
@@ -2057,7 +1854,7 @@ def train_and_evaluate_tabpfn(
 
     elapsed_total = time.perf_counter() - t0
     summary: dict[str, Any] = {
-        "model": f"TabPFNRegressor({model_version}, backend={resolved_backend})",
+        "model": f"TabPFNRegressor({model_version}, backend={resolved_backend}, single_full_fit)",
         "backend": resolved_backend,
         "model_version": model_version,
         "model_path": model_path,
@@ -2069,7 +1866,6 @@ def train_and_evaluate_tabpfn(
         "predict_sublosses": predict_sublosses,
         "n_estimators": n_estimators,
         "fit_mode": fit_mode,
-        "oof_folds": oof_folds,
         "seed": seed,
         "device": device,
         "elapsed_sec": elapsed_total,
@@ -2079,13 +1875,6 @@ def train_and_evaluate_tabpfn(
         "out_dir": str(out_dir.resolve()),
         "fullfit_trainval": tv_full_metrics,
         "fullfit_trainval_moving_average": ma_tv_full,
-        "oof_spearman": {
-            "total": oof_rho_total,
-            "yolo_val_only": oof_rho_val,
-            "yolo_val_ndcg20": oof_ndcg_val,
-        },
-        "oof_moving_average_stats": ma_oof_stats,
-        "fold_metrics": fold_metrics_list,
         "test_evaluation": test_summary,
         "extra_eval_evaluation": extra_summary,
         "all_data_evaluation": all_data_metrics,
@@ -2095,16 +1884,11 @@ def train_and_evaluate_tabpfn(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
 
-    print(f"\n=== {model_label} Summary (elapsed {elapsed_total:.1f}s) ===")
+    print(f"\n=== {model_label} Summary — Single Full-Fit (elapsed {elapsed_total:.1f}s) ===")
     print(
         f"Full-Fit train+val (in-sample): Spearman ρ={tv_full_metrics.get('spearman_total', float('nan')):.4f} "
         f"| NDCG@20%={tv_full_metrics.get('ndcg20_total', float('nan')):.4f}"
     )
-    if oof_folds >= 2:
-        print(
-            f"OOF {oof_folds}-Fold (train+val):       Spearman ρ={oof_rho_total:.4f} "
-            f"| Unseen Val ρ={oof_rho_val:.4f} | Unseen Val NDCG@20%={oof_ndcg_val:.4f}"
-        )
     if test_summary and "spearman_total" in test_summary:
         print(
             f"Test/Pool Full-Fit:             Spearman ρ={test_summary['spearman_total']:.4f} "
@@ -2119,12 +1903,6 @@ def train_and_evaluate_tabpfn(
             f"Top-100 mean_loss={test_summary['top100_mean_true_loss']:.3f} "
             f"({test_summary['top100_oracle_capture_ratio']*100:.1f}%)"
         )
-        if "kfold_ensemble" in test_summary:
-            ke = test_summary["kfold_ensemble"]
-            print(
-                f"Test/Pool {oof_folds}-Fold Ensemble:     Spearman ρ={ke['spearman_total']:.4f} "
-                f"| NDCG@20%={ke['ndcg20_total']:.4f} | Top-100 mean_loss={ke['top100_mean_true_loss']:.3f}"
-            )
     if extra_summary and "spearman_total" in extra_summary:
         print(
             f"Extra Frozen Test Full-Fit:     Spearman ρ={extra_summary['spearman_total']:.4f} "
@@ -2138,12 +1916,12 @@ def train_and_evaluate_tabpfn(
     if not disable_metrics_csv:
         csv_target = metrics_csv if metrics_csv is not None else DEFAULT_METRICS_CSV
         predictor_row: dict[str, Any] = {
-            "predictor_oof_spearman_total": oof_rho_total,
+            "predictor_oof_spearman_total": float("nan"),
             "predictor_oof_spearman_box": float("nan"),
             "predictor_oof_spearman_cls": float("nan"),
             "predictor_oof_spearman_dfl": float("nan"),
-            "predictor_oof_spearman_yolo_val": oof_rho_val,
-            "predictor_oof_ndcg20_yolo_val": oof_ndcg_val,
+            "predictor_oof_spearman_yolo_val": float("nan"),
+            "predictor_oof_ndcg20_yolo_val": float("nan"),
         }
         if test_summary and "spearman_total" in test_summary:
             t50 = test_summary["top50"]
@@ -2225,7 +2003,7 @@ def train_and_evaluate_tabpfn(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Train TabPFN 3.5 Loss Predictor (full-fit on train+val + optional K-fold OOF), "
+            "Single Full-Fit TabPFN 3.5 Loss Predictor on 100% train+val (no K-fold): "
             "predict on all extracted splits, plot Moving Average / Gain Curves, and compare to train_loss_predictor.py."
         )
     )
@@ -2334,12 +2112,6 @@ def main() -> None:
         default=None,
         help="Chunk size for predict() (default: 0 for tabpfn-client parallel server chunking, 1024 for local GPU)",
     )
-    parser.add_argument(
-        "--oof-folds",
-        type=int,
-        default=0,
-        help="Optional stratified K-folds for leak-free OOF diagnostics on train+val (default: 0 = full-fit only on 100%% train+val)",
-    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument("--ma-window", type=int, default=None, help="Sliding moving-average window (default: auto)")
     parser.add_argument("--device", type=str, default="auto", help="Device: auto | cuda | cuda:0 | cpu (default: auto)")
@@ -2408,7 +2180,6 @@ def main() -> None:
         n_estimators=args.n_estimators,
         fit_mode=args.fit_mode,
         predict_batch_size=args.predict_batch_size,
-        oof_folds=args.oof_folds,
         seed=args.seed,
         ma_window=args.ma_window,
         device_str=args.device,

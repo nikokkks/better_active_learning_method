@@ -57,7 +57,6 @@ TABPFN_TARGET_TRANSFORM="raw" # raw | log1p | intra_split_z
 TABPFN_PRED_STAT="mean"    # mean | median
 TABPFN_N_ESTIMATORS="auto"
 TABPFN_FIT_MODE="fit_preprocessors"
-TABPFN_OOF_FOLDS=0         # 0 = Full-Fit 100% train+val uniquement (rapide) ; >1 ajoute OOF CV
 # Paramètres prédicteur DL (utilisés si --lp-arch shift_proof_ens|residual_mlp|ens_b_lse|legacy_bignet)
 LP_EPOCHS=500
 LP_BATCH=64
@@ -106,7 +105,6 @@ Options:
   --tabpfn-version VER   TabPFN version: v3.5 (défaut) | v3.5-fast | v3 | v2.5
   --tabpfn-backend NAME  TabPFN backend: local (défaut) | client | auto
   --tabpfn-feature-set S Features TabPFN: ultra (défaut) | raw | raw_only | mono42
-  --tabpfn-oof-folds N   Folds OOF CV TabPFN (défaut: 0 = Full-Fit seul sur tout train+val)
   --tabpfn-n-estimators N Nombre de passes TabPFN ('auto' ou entier, défaut: auto)
   --lp-epochs N          Loss Predictor DL epochs per fold (default: 500)
   --lp-batch N           Loss Predictor batch size (default: 64)
@@ -154,7 +152,6 @@ while [[ $# -gt 0 ]]; do
     --tabpfn-pred-stat)    TABPFN_PRED_STAT="$2"; shift 2 ;;
     --tabpfn-n-estimators) TABPFN_N_ESTIMATORS="$2"; shift 2 ;;
     --tabpfn-fit-mode)     TABPFN_FIT_MODE="$2"; shift 2 ;;
-    --tabpfn-oof-folds)    TABPFN_OOF_FOLDS="$2"; shift 2 ;;
     --lp-epochs)           LP_EPOCHS="$2"; shift 2 ;;
     --lp-batch)        LP_BATCH="$2"; shift 2 ;;
     --lp-lr)           LP_LR="$2"; shift 2 ;;
@@ -232,7 +229,7 @@ echo " Training:    epochs=${RFDETR_EPOCHS}, batch=${RFDETR_BATCH}x${RFDETR_GRAD
 if [[ "${STRATEGY}" == "random" ]]; then
   echo " Predictor:   SKIPPED (strategy=random baseline)"
 elif [[ "${LP_ARCH}" == "tabpfn" ]]; then
-  echo " Predictor:   TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, Full-Fit 100% train+val, features=${TABPFN_FEATURE_SET}, target=${TABPFN_TARGET_TRANSFORM}, n_est=${TABPFN_N_ESTIMATORS}, oof_folds=${TABPFN_OOF_FOLDS})"
+  echo " Predictor:   TabPFN ${TABPFN_VERSION} (${TABPFN_BACKEND}, 1x Full-Fit 100% train+val, features=${TABPFN_FEATURE_SET}, target=${TABPFN_TARGET_TRANSFORM}, n_est=${TABPFN_N_ESTIMATORS})"
 else
   echo " Predictor:   arch=${LP_ARCH}, ${LP_FOLDS}-fold, epochs=${LP_EPOCHS}, lr=${LP_LR}, ChampRank(lam=${LP_LAMBDA_WEIGHT}+mle=${LP_LISTMLE_WEIGHT}@top${LP_LISTMLE_TOPK}, val_w=${LP_VAL_WEIGHT}), select=MA${LP_CKPT_MA}(-Lambda@val), fusion=${LP_FUSION}@${LP_FUSION_BETA}"
 fi
@@ -373,7 +370,6 @@ while true; do
         --pred-stat "${TABPFN_PRED_STAT}"
         --n-estimators "${TABPFN_N_ESTIMATORS}"
         --fit-mode "${TABPFN_FIT_MODE}"
-        --oof-folds "${TABPFN_OOF_FOLDS}"
         --seed "${SEED}"
         --metrics-csv "${METRICS_CSV}"
       )
